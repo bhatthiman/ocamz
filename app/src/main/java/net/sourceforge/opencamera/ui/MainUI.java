@@ -618,7 +618,7 @@ public class MainUI {
             view.setLayoutParams(layoutParams);
             setViewRotation(view, ui_rotation);
 
-            view = main_activity.findViewById(R.id.smooth_zoom_button);
+            view = main_activity.findViewById(R.id.smooth_zoom_controls);
             if( view != null ) {
                 layoutParams = (RelativeLayout.LayoutParams)view.getLayoutParams();
                 layoutParams.addRule(align_parent_left, 0);
@@ -640,7 +640,10 @@ public class MainUI {
                     setMarginsForSystemUI(layoutParams, szMargin, szMargin, szMargin, szMargin);
                 }
                 view.setLayoutParams(layoutParams);
-                setViewRotation(view, ui_rotation);
+                View szBtn = main_activity.findViewById(R.id.smooth_zoom_button);
+                if( szBtn != null ) setViewRotation(szBtn, ui_rotation);
+                View szSettingsBtn = main_activity.findViewById(R.id.smooth_zoom_settings_button);
+                if( szSettingsBtn != null ) setViewRotation(szSettingsBtn, ui_rotation);
             }
 
             view = main_activity.findViewById(R.id.zoom_seekbar);
@@ -1172,35 +1175,38 @@ public class MainUI {
         updateSmoothZoomButton();
     }
 
-    /** Updates visibility and appearance of the dedicated small SZ Smooth Auto-Zoom button. */
+    /** Updates visibility and appearance of the two small zoom-slider buttons (SZ and gear). */
     public void updateSmoothZoomButton() {
+        View controls = main_activity.findViewById(R.id.smooth_zoom_controls);
         Button szButton = main_activity.findViewById(R.id.smooth_zoom_button);
-        if( szButton == null ) {
+        Button szSettingsButton = main_activity.findViewById(R.id.smooth_zoom_settings_button);
+        if( controls == null || szButton == null ) {
             return;
         }
         if( main_activity.getPreview() == null ) {
-            szButton.setVisibility(View.GONE);
+            controls.setVisibility(View.GONE);
             return;
         }
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(main_activity);
-        String mode = prefs.getString(PreferenceKeys.SmoothZoomModePreferenceKey, "tier1_fallback");
-        boolean enabled = !"off".equals(mode);
         boolean isVideo = main_activity.getPreview().isVideo();
-        boolean szActive = main_activity.getPreview().isSmoothZoomWorkflowActive();
-        boolean normalRecording = main_activity.getPreview().isVideoRecording() && !szActive;
+        boolean supportsZoom = main_activity.getPreview().supportsZoom();
+        boolean sweeping = main_activity.isZoomSliderSweepRunning();
+        boolean recording = main_activity.getPreview().isVideoRecording();
 
-        if( !isVideo || !enabled || immersive_mode || normalRecording ) {
-            szButton.setVisibility(View.GONE);
+        if( !isVideo || !supportsZoom || immersive_mode ) {
+            controls.setVisibility(View.GONE);
             return;
         }
-        szButton.setVisibility(View.VISIBLE);
-        if( szActive ) {
+        controls.setVisibility(View.VISIBLE);
+        if( sweeping ) {
             szButton.setText(R.string.smooth_zoom_button_stop_label);
             szButton.setBackgroundResource(R.drawable.smooth_zoom_button_active_bg);
         }
         else {
             szButton.setText(R.string.smooth_zoom_button_label);
             szButton.setBackgroundResource(R.drawable.smooth_zoom_button_bg);
+        }
+        if( szSettingsButton != null ) {
+            szSettingsButton.setVisibility((sweeping || recording) ? View.GONE : View.VISIBLE);
         }
     }
 

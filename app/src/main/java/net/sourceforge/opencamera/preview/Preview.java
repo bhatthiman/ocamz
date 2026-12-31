@@ -6097,37 +6097,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         nextVideoFileInfo = null;
         final VideoProfile profile = getVideoProfile();
         smooth_zoom_fell_back_to_tier1 = false;
-        if( smooth_zoom_requested && !max_filesize_restart ) {
-            AutoZoomProfile szProfile = buildSmoothZoomProfile(profile);
-            if( szProfile.mode != AutoZoomProfile.Mode.OFF ) {
-                if( !(camera_controller instanceof CameraController2) ) {
-                    smooth_zoom_requested = false;
-                    Log.w(TAG, "Smooth Auto-Zoom requires Camera2 API");
-                    showToast(null, "Smooth Auto-Zoom needs Camera2 API (Settings > Camera API)");
-                }
-                else if( szProfile.mode == AutoZoomProfile.Mode.HYBRID_4K_CROP
-                        || szProfile.mode == AutoZoomProfile.Mode.SINGLE_LENS_CROP ) {
-                    if( Build.VERSION.SDK_INT < Build.VERSION_CODES.O ) {
-                        smooth_zoom_fell_back_to_tier1 = true;
-                        showToast(null, "Smooth Zoom: using Smooth Camera2 (Android < 8)");
-                    }
-                    else if( startSmoothZoomRecording(profile, szProfile) ) {
-                        smooth_zoom_requested = false;
-                        return;
-                    }
-                    else {
-                        // Fall back cleanly to Option A (MediaRecorder + continuous CONTROL_ZOOM_RATIO).
-                        smooth_zoom_fell_back_to_tier1 = true;
-                    }
-                }
-            }
-            else {
-                smooth_zoom_requested = false;
-                if( camera_controller instanceof CameraController2 ) {
-                    ((CameraController2) camera_controller).setSmoothZoomTier1Options(false, false, false, null);
-                }
-            }
-        }
+        smooth_zoom_requested = false;
         VideoFileInfo info = createVideoFile(profile.fileExtension);
         if( info == null ) {
             smooth_zoom_requested = false;
@@ -6267,7 +6237,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     throw new IOException();
                 }
 
-                boolean want_photo_video_recording = !smooth_zoom_requested && supportsPhotoVideoRecording() && applicationInterface.usePhotoVideoRecording();
+                boolean want_photo_video_recording = supportsPhotoVideoRecording() && applicationInterface.usePhotoVideoRecording();
 
                 camera_controller.initVideoRecorderPostPrepare(local_video_recorder, want_photo_video_recording);
                 if( test_video_cameracontrollerexception ) {

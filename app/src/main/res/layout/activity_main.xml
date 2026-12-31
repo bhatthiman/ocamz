@@ -116,25 +116,52 @@
         android:visibility="gone"
         />
 
-    <Button
-        android:id="@+id/smooth_zoom_button"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
-        android:minWidth="0dp"
-        android:minHeight="0dp"
-        android:padding="0dp"
-        android:text="@string/smooth_zoom_button_label"
-        android:textColor="#FFFFFFFF"
-        android:textSize="12sp"
-        android:textStyle="bold"
-        android:textAllCaps="true"
+    <LinearLayout
+        android:id="@+id/smooth_zoom_controls"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
         android:gravity="center"
-        android:contentDescription="@string/smooth_zoom_button_desc"
-        android:background="@drawable/smooth_zoom_button_bg"
-        android:stateListAnimator="@animator/button_animation"
-        android:onClick="clickedSmoothZoom"
         android:visibility="gone"
-        />
+        >
+
+        <Button
+            android:id="@+id/smooth_zoom_button"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:padding="0dp"
+            android:text="@string/smooth_zoom_button_label"
+            android:textColor="#FFFFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:textAllCaps="true"
+            android:gravity="center"
+            android:contentDescription="@string/smooth_zoom_button_desc"
+            android:background="@drawable/smooth_zoom_button_bg"
+            android:stateListAnimator="@animator/button_animation"
+            android:onClick="clickedSmoothZoom"
+            />
+
+        <Button
+            android:id="@+id/smooth_zoom_settings_button"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginTop="8dp"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:padding="0dp"
+            android:text="@string/smooth_zoom_settings_button_label"
+            android:textColor="#FFFFFFFF"
+            android:textSize="16sp"
+            android:gravity="center"
+            android:contentDescription="@string/smooth_zoom_settings_button_desc"
+            android:background="@drawable/smooth_zoom_button_bg"
+            android:stateListAnimator="@animator/button_animation"
+            android:onClick="clickedSmoothZoomSettings"
+            />
+    </LinearLayout>
 
     <SeekBar
         android:id="@+id/zoom_seekbar"

@@ -1108,7 +1108,9 @@
     <string name="preference_smooth_zoom_mode_tier1">Smooth Camera2 (recommended)</string>
     <string name="smooth_zoom_button_label" translatable="false">SZ</string>
     <string name="smooth_zoom_button_stop_label" translatable="false">■</string>
-    <string name="smooth_zoom_button_desc">Start or stop Smooth Auto-Zoom video recording</string>
+    <string name="smooth_zoom_button_desc">Start or stop automatic zoom slider sweep</string>
+    <string name="smooth_zoom_settings_button_label" translatable="false">⚙</string>
+    <string name="smooth_zoom_settings_button_desc">Smooth zoom slider timing and max zoom settings</string>
     <string name="preference_smooth_zoom_max">Max zoom target</string>
     <string name="preference_smooth_zoom_max_summary">Peak zoom level during sweep\n%s</string>
     <string name="preference_smooth_zoom_max_auto">Auto (telephoto lens)</string>
