@@ -4,13 +4,20 @@ on:
   push:
     branches:
       - feat/tier2-smooth-zoom
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag to publish (e.g. v1.57.1-ocamz.1)'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
     timeout-minutes: 25
 
     steps:
@@ -68,7 +75,40 @@ jobs:
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: camimort2-smoothzoom-debug-apk
+          name: ocamz-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -e
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          SRC_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          OUT_APK="ocamz-${TAG}.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          cat <<'EOF' > release-notes.md
+          Open Camera v1.57.1 with Smooth Auto-Zoom (2-button native zoom slider + 5 zoom curves).
+
+          - **SZ button:** Smoothly sweeps Open Camera's native zoom slider using Choreographer VSYNC timing and continuous float Camera2 zoom ratios (no 1.0x dead-zone pause).
+          - **Gear button:** Quick popup for zoom-in time, hold time, zoom-out time, max zoom limit, start-from-widest lens, and 5 zoom curves (Smooth Log, Logarithmic, Linear, Linear smooth ease, Ease-In).
+          - **100% native recording:** Uses Open Camera's own recording, orientation, audio, and lens switching.
+
+          *Note: This APK is signed with the standard Android debug keystore so it installs directly over previous test builds without a signature mismatch.*
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT_APK" --clobber
+          else
+            gh release create "$TAG" "$OUT_APK" \
+              --target "$GITHUB_SHA" \
+              --title "ocamz ${TAG}" \
+              --notes-file release-notes.md
+          fi
