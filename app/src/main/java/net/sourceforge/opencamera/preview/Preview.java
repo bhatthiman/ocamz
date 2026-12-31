@@ -4599,6 +4599,39 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         }
     }
 
+    /**
+     * Updates zoom directly with a continuous float zoom ratio on Camera2 (skipping duplicate 1.0x
+     * seekbar dead-zones, integer rounding, per-frame preference writes, and clearFocusAreas()).
+     */
+    public void setZoomRatioSmooth(int nearest_zoom_factor, float target_zoom_ratio) {
+        if( zoom_transition_runnable != null ) {
+            zoom_transition_handler.removeCallbacks(zoom_transition_runnable);
+            zoom_transition_runnable = null;
+        }
+        if( camera_controller == null || !has_zoom || zoom_ratios == null || zoom_ratios.isEmpty() ) {
+            return;
+        }
+        int clamped_idx = Math.max(0, Math.min(max_zoom_factor, nearest_zoom_factor));
+        if( using_android_l ) {
+            float min_r = this.zoom_ratios.get(0) / 100.0f;
+            float max_r = this.zoom_ratios.get(max_zoom_factor) / 100.0f;
+            float clamped_ratio = Math.max(min_r, Math.min(max_r, target_zoom_ratio));
+            camera_controller.setZoom(clamped_idx, clamped_ratio);
+        }
+        else {
+            camera_controller.setZoom(clamped_idx, -1.0f);
+        }
+    }
+
+    /** Persists the final zoom index once a smooth slider sweep completes or stops. */
+    public void finishZoomRatioSmooth(int final_zoom_factor) {
+        if( camera_controller == null || !has_zoom ) {
+            return;
+        }
+        int clamped_idx = Math.max(0, Math.min(max_zoom_factor, final_zoom_factor));
+        applicationInterface.setZoomPref(clamped_idx);
+    }
+
     public void setFocusDistance(float new_focus_distance, boolean is_target_distance, boolean show_toast) {
         if( MyDebug.LOG ) {
             Log.d(TAG, "setFocusDistance: " + new_focus_distance);

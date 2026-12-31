@@ -402,4 +402,5 @@ public class PreferenceKeys {
     public static final String SmoothZoomDisableEisPreferenceKey = "preference_smooth_zoom_disable_eis";
     public static final String SmoothZoomLockAePreferenceKey = "preference_smooth_zoom_lock_ae";
     public static final String SmoothZoomStartWidestPreferenceKey = "preference_smooth_zoom_start_widest";
+    public static final String SmoothZoomCurvePreferenceKey = "preference_smooth_zoom_curve";
 }
