@@ -7669,9 +7669,43 @@ public class CameraController2 extends CameraController {
         this.smooth_zoom_settings_override_zoom = supported;
     }
 
+    /** Returns the raw hardware minimum zoom ratio from CONTROL_ZOOM_RATIO_RANGE (e.g. 0.5f). */
+    public float getRawMinZoomRatio() {
+        if( characteristics != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+            try {
+                Range<Float> range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if( range != null && range.getLower() > 0.0f ) {
+                    return range.getLower();
+                }
+            }
+            catch(AssertionError | Exception ignored) {}
+        }
+        return (zoom_ratios != null && !zoom_ratios.isEmpty()) ? zoom_ratios.get(0) / 100.0f : 1.0f;
+    }
+
+    /** Returns the raw hardware maximum zoom ratio from CONTROL_ZOOM_RATIO_RANGE. */
+    public float getRawMaxZoomRatio() {
+        if( characteristics != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+            try {
+                Range<Float> range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if( range != null && range.getUpper() > 0.0f ) {
+                    return range.getUpper();
+                }
+            }
+            catch(AssertionError | Exception ignored) {}
+        }
+        if( characteristics != null ) {
+            Float maxDigital = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            if( maxDigital != null && maxDigital > 1.0f ) {
+                return maxDigital;
+            }
+        }
+        return (zoom_ratios != null && !zoom_ratios.isEmpty()) ? zoom_ratios.get(zoom_ratios.size() - 1) / 100.0f : 1.0f;
+    }
+
     /**
      * Directly updates CONTROL_ZOOM_RATIO on the repeating capture request without seekbar
-     * stickiness or UI thread hops. Uses CONTROL_SETTINGS_OVERRIDE_ZOOM on API 34+ when supported.
+     * stickiness or UI thread hops. Uses CONTROL_SETTINGS_OVERRIDE_ZOOM on API 34+ only when enabled.
      */
     public void setZoomRatioDirect(float zoomRatio) {
         synchronized( background_camera_lock ) {
@@ -7679,8 +7713,8 @@ public class CameraController2 extends CameraController {
                 return;
             }
             if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
-                float minR = (zoom_ratios != null && !zoom_ratios.isEmpty()) ? zoom_ratios.get(0) / 100.0f : 1.0f;
-                float maxR = (zoom_ratios != null && !zoom_ratios.isEmpty()) ? zoom_ratios.get(zoom_ratios.size() - 1) / 100.0f : 1.0f;
+                float minR = getRawMinZoomRatio();
+                float maxR = getRawMaxZoomRatio();
                 float clamped = HybridZoomCoordinator.clamp(zoomRatio, minR, maxR);
                 camera_settings.has_control_zoom_ratio = true;
                 camera_settings.control_zoom_ratio = clamped;

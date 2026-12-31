@@ -618,6 +618,31 @@ public class MainUI {
             view.setLayoutParams(layoutParams);
             setViewRotation(view, ui_rotation);
 
+            view = main_activity.findViewById(R.id.smooth_zoom_button);
+            if( view != null ) {
+                layoutParams = (RelativeLayout.LayoutParams)view.getLayoutParams();
+                layoutParams.addRule(align_parent_left, 0);
+                layoutParams.addRule(align_parent_right, 0);
+                layoutParams.addRule(align_parent_top, 0);
+                layoutParams.addRule(align_parent_bottom, 0);
+                layoutParams.addRule(ui_independent_above, 0);
+                layoutParams.addRule(ui_independent_below, 0);
+                layoutParams.addRule(ui_independent_left_of, R.id.take_photo);
+                layoutParams.addRule(ui_independent_right_of, 0);
+                layoutParams.addRule(center_vertical, RelativeLayout.TRUE);
+                layoutParams.addRule(center_horizontal, 0);
+                layoutParams.addRule(align_top, 0);
+                layoutParams.addRule(align_bottom, 0);
+                layoutParams.addRule(align_left, 0);
+                layoutParams.addRule(align_right, 0);
+                {
+                    int szMargin = (int) (10 * scale + 0.5f);
+                    setMarginsForSystemUI(layoutParams, szMargin, szMargin, szMargin, szMargin);
+                }
+                view.setLayoutParams(layoutParams);
+                setViewRotation(view, ui_rotation);
+            }
+
             view = main_activity.findViewById(R.id.zoom_seekbar);
             layoutParams = (RelativeLayout.LayoutParams)view.getLayoutParams();
             // align close to the edge of screen
@@ -1144,6 +1169,39 @@ public class MainUI {
             view.setImageResource(resource);
             view.setTag(resource); // for testing
         }
+        updateSmoothZoomButton();
+    }
+
+    /** Updates visibility and appearance of the dedicated small SZ Smooth Auto-Zoom button. */
+    public void updateSmoothZoomButton() {
+        Button szButton = main_activity.findViewById(R.id.smooth_zoom_button);
+        if( szButton == null ) {
+            return;
+        }
+        if( main_activity.getPreview() == null ) {
+            szButton.setVisibility(View.GONE);
+            return;
+        }
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(main_activity);
+        String mode = prefs.getString(PreferenceKeys.SmoothZoomModePreferenceKey, "tier1_fallback");
+        boolean enabled = !"off".equals(mode);
+        boolean isVideo = main_activity.getPreview().isVideo();
+        boolean szActive = main_activity.getPreview().isSmoothZoomWorkflowActive();
+        boolean normalRecording = main_activity.getPreview().isVideoRecording() && !szActive;
+
+        if( !isVideo || !enabled || immersive_mode || normalRecording ) {
+            szButton.setVisibility(View.GONE);
+            return;
+        }
+        szButton.setVisibility(View.VISIBLE);
+        if( szActive ) {
+            szButton.setText(R.string.smooth_zoom_button_stop_label);
+            szButton.setBackgroundResource(R.drawable.smooth_zoom_button_active_bg);
+        }
+        else {
+            szButton.setText(R.string.smooth_zoom_button_label);
+            szButton.setBackgroundResource(R.drawable.smooth_zoom_button_bg);
+        }
     }
 
     /** Set content description for switch camera button.
@@ -1297,6 +1355,7 @@ public class MainUI {
                 if( main_activity.showSwitchMultiCamIcon() )
                     switchMultiCameraButton.setVisibility(visibility);
                 switchVideoButton.setVisibility(visibility);
+                updateSmoothZoomButton();
                 if( main_activity.supportsExposureButton() )
                     exposureButton.setVisibility(visibility);
                 onScreenIcons.setVisibility(visibility, visibility);
@@ -1385,6 +1444,7 @@ public class MainUI {
                 if( main_activity.showSwitchMultiCamIcon() )
                     switchMultiCameraButton.setVisibility(visibility);
                 switchVideoButton.setVisibility(visibility);
+                updateSmoothZoomButton();
                 if( main_activity.supportsExposureButton() )
                     exposureButton.setVisibility(visibility_video); // still allow exposure when recording video
                 onScreenIcons.setVisibility(visibility, visibility_video);

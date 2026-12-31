@@ -1102,10 +1102,13 @@
     <string name="preference_category_smooth_zoom">Smooth Auto-Zoom</string>
     <string name="preference_smooth_zoom_mode">Auto-zoom sweep mode</string>
     <string name="preference_smooth_zoom_mode_summary">Widest lens to telephoto, hold, and reverse smoothly\n%s</string>
-    <string name="preference_smooth_zoom_mode_off">Off (standard video)</string>
-    <string name="preference_smooth_zoom_mode_hybrid">Hybrid 4K crop to 720p (best clarity)</string>
-    <string name="preference_smooth_zoom_mode_single">Single-lens 4K crop (no lens switch)</string>
-    <string name="preference_smooth_zoom_mode_tier1">Standard Camera2 ramp (fallback)</string>
+    <string name="preference_smooth_zoom_mode_off">Off</string>
+    <string name="preference_smooth_zoom_mode_hybrid">Experimental 4K GL crop to 720p</string>
+    <string name="preference_smooth_zoom_mode_single">Experimental single-lens 4K crop</string>
+    <string name="preference_smooth_zoom_mode_tier1">Smooth Camera2 (recommended)</string>
+    <string name="smooth_zoom_button_label" translatable="false">SZ</string>
+    <string name="smooth_zoom_button_stop_label" translatable="false">■</string>
+    <string name="smooth_zoom_button_desc">Start or stop Smooth Auto-Zoom video recording</string>
     <string name="preference_smooth_zoom_max">Max zoom target</string>
     <string name="preference_smooth_zoom_max_summary">Peak zoom level during sweep\n%s</string>
     <string name="preference_smooth_zoom_max_auto">Auto (telephoto lens)</string>

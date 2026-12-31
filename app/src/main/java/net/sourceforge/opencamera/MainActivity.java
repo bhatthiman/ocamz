@@ -1835,6 +1835,17 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         this.takePicture(false);
     }
 
+    /** User has clicked the dedicated small SZ button for Smooth Auto-Zoom video recording.
+     */
+    public void clickedSmoothZoom(View view) {
+        if( MyDebug.LOG )
+            Log.d(TAG, "clickedSmoothZoom");
+        if( preview != null ) {
+            preview.toggleSmoothZoomRecording();
+        }
+        mainUI.updateSmoothZoomButton();
+    }
+
     /** User has clicked button to take a photo snapshot whilst video recording.
      */
     public void clickedTakePhotoVideoSnapshot(View view) {

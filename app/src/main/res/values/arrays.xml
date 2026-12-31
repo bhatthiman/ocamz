@@ -1053,15 +1053,15 @@
 
     <!-- Smooth Auto-Zoom -->
     <string-array name="preference_smooth_zoom_mode_entries">
+        <item>@string/preference_smooth_zoom_mode_tier1</item>
         <item>@string/preference_smooth_zoom_mode_hybrid</item>
         <item>@string/preference_smooth_zoom_mode_single</item>
-        <item>@string/preference_smooth_zoom_mode_tier1</item>
         <item>@string/preference_smooth_zoom_mode_off</item>
     </string-array>
     <string-array name="preference_smooth_zoom_mode_values">
+        <item>tier1_fallback</item>
         <item>hybrid_4k_crop</item>
         <item>single_lens_crop</item>
-        <item>tier1_fallback</item>
         <item>off</item>
     </string-array>
 
