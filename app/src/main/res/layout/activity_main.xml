@@ -127,7 +127,7 @@
         android:textColor="#FFFFFFFF"
         android:textSize="12sp"
         android:textStyle="bold"
-        android:allCaps="true"
+        android:textAllCaps="true"
         android:gravity="center"
         android:contentDescription="@string/smooth_zoom_button_desc"
         android:background="@drawable/smooth_zoom_button_bg"
