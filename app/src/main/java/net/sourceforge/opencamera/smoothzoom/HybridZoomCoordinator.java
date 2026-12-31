@@ -97,8 +97,16 @@ public final class HybridZoomCoordinator {
     }
 
     private static final int METADATA_RING_CAPACITY = 64;
-    /** Switch down slightly below anchor ratio (2%) to prevent boundary ping-pong. */
-    private static final float DOWN_SWITCH_HYSTERESIS = 0.98f;
+    /**
+     * Pre-switch downward to the wider lens when targetZoom drops to anchor * 1.08f during
+     * ZOOM_OUT. This gives the Camera2 HAL 2-3 frames of head start while targetZoom is still
+     * safely inside the narrower lens's FOV (gpuCrop >= 1.0f -> zero freeze, zero black border).
+     */
+    private static final float DOWN_PRESWITCH_FACTOR = 1.08f;
+    /** Cap per-frame virtual clock step so HAL frame drops during lens swaps never lunge zoom. */
+    private static final long MAX_FRAME_DT_NS = 50_000_000L; // 50 ms
+    /** During HOLD tail, pre-switch from a telephoto anchor if the wider lens covers zMax cleanly. */
+    private static final long HOLD_PRESWITCH_MS = 180L;
     /** Small epsilon when checking anchor equality. */
     private static final float ANCHOR_EPSILON = 0.005f;
     /**
@@ -125,8 +133,9 @@ public final class HybridZoomCoordinator {
     private String latestPhysicalId;
 
     private Phase phase = Phase.IDLE;
-    private long phaseStartNs = 0L;
-    private boolean needsPhaseStartAnchor = false;
+    private long phaseElapsedNs = 0L;
+    private long lastFrameTimestampNs = 0L;
+    private boolean hasLastFrameTimestamp = false;
     private float currentOpticalAnchor;
     private float lastGpuCropZoom = 1.0f;
     private boolean hasLastGpuCropZoom = false;
@@ -255,8 +264,9 @@ public final class HybridZoomCoordinator {
 
     /** Arms the sweep at zMin and enters PREROLL (or ZOOM_IN if prerollMs == 0). */
     public synchronized void start(long nowNs) {
-        this.phaseStartNs = nowNs;
-        this.needsPhaseStartAnchor = true;
+        this.phaseElapsedNs = 0L;
+        this.lastFrameTimestampNs = nowNs;
+        this.hasLastFrameTimestamp = false;
         this.hasLastGpuCropZoom = false;
         this.lastGpuCropZoom = 1.0f;
         this.currentOpticalAnchor = selectInitialAnchor();
@@ -270,7 +280,8 @@ public final class HybridZoomCoordinator {
     /** Cancels any active sweep and resets back to IDLE at zMin. */
     public synchronized void cancel() {
         this.phase = Phase.IDLE;
-        this.needsPhaseStartAnchor = false;
+        this.phaseElapsedNs = 0L;
+        this.hasLastFrameTimestamp = false;
         this.hasLastGpuCropZoom = false;
         this.lastGpuCropZoom = 1.0f;
         this.currentOpticalAnchor = selectInitialAnchor();
@@ -317,10 +328,20 @@ public final class HybridZoomCoordinator {
      * the exact optical anchor request plus latency-compensated GLSL crop factor.
      */
     public synchronized FrameZoomDecision onFrame(long frameTimestampNs) {
-        if (needsPhaseStartAnchor && (phase == Phase.PREROLL || phase == Phase.ZOOM_IN)) {
-            phaseStartNs = frameTimestampNs;
-            needsPhaseStartAnchor = false;
+        if (!hasLastFrameTimestamp) {
+            lastFrameTimestampNs = frameTimestampNs;
+            hasLastFrameTimestamp = true;
+        } else if (phase != Phase.IDLE && phase != Phase.DONE) {
+            long rawDt = frameTimestampNs - lastFrameTimestampNs;
+            lastFrameTimestampNs = frameTimestampNs;
+            if (rawDt > 0L) {
+                phaseElapsedNs += Math.min(rawDt, MAX_FRAME_DT_NS);
+            }
+        } else {
+            lastFrameTimestampNs = frameTimestampNs;
         }
+
+        long elapsedMs = phaseElapsedNs / 1_000_000L;
         float targetZoom = zMin;
         float progress = 0f;
         boolean zoomingUp = true;
@@ -333,10 +354,9 @@ public final class HybridZoomCoordinator {
                 break;
 
             case PREROLL: {
-                long elapsedMs = (frameTimestampNs - phaseStartNs) / 1_000_000L;
                 if (elapsedMs >= profile.prerollMs) {
                     phase = Phase.ZOOM_IN;
-                    phaseStartNs = frameTimestampNs;
+                    phaseElapsedNs = 0L;
                     progress = 0f;
                 } else {
                     progress = profile.prerollMs > 0L
@@ -349,11 +369,10 @@ public final class HybridZoomCoordinator {
             }
 
             case ZOOM_IN: {
-                long elapsedMs = Math.max(0L, (frameTimestampNs - phaseStartNs) / 1_000_000L);
                 if (elapsedMs >= profile.zoomInMs) {
                     targetZoom = zMax;
                     progress = 1f;
-                    phaseStartNs = frameTimestampNs;
+                    phaseElapsedNs = 0L;
                     phase = profile.holdMs > 0L ? Phase.HOLD : Phase.ZOOM_OUT;
                 } else {
                     progress = clamp((float) elapsedMs / (float) profile.zoomInMs, 0f, 1f);
@@ -364,12 +383,15 @@ public final class HybridZoomCoordinator {
             }
 
             case HOLD: {
-                long elapsedMs = Math.max(0L, (frameTimestampNs - phaseStartNs) / 1_000_000L);
                 targetZoom = zMax;
-                zoomingUp = true;
+                long remainingHoldMs = profile.holdMs - elapsedMs;
+                // Pre-switch downward near the end of HOLD so reversal starts smoothly without
+                // freezing/dropping frames at the optical anchor turnaround boundary.
+                boolean preSwitchDown = remainingHoldMs <= HOLD_PRESWITCH_MS;
+                zoomingUp = !preSwitchDown;
                 if (elapsedMs >= profile.holdMs) {
                     phase = Phase.ZOOM_OUT;
-                    phaseStartNs = frameTimestampNs;
+                    phaseElapsedNs = 0L;
                     progress = 0f;
                 } else {
                     progress = profile.holdMs > 0L
@@ -380,12 +402,11 @@ public final class HybridZoomCoordinator {
             }
 
             case ZOOM_OUT: {
-                long elapsedMs = Math.max(0L, (frameTimestampNs - phaseStartNs) / 1_000_000L);
                 if (elapsedMs >= profile.zoomOutMs) {
                     targetZoom = zMin;
                     progress = 1f;
                     phase = Phase.DONE;
-                    phaseStartNs = frameTimestampNs;
+                    phaseElapsedNs = 0L;
                 } else {
                     progress = clamp((float) elapsedMs / (float) profile.zoomOutMs, 0f, 1f);
                     targetZoom = logInterpolate(zMin, zMax, smootherStep(1.0f - progress));
@@ -483,8 +504,8 @@ public final class HybridZoomCoordinator {
         if (anchors.length == 1) {
             return anchors[0];
         }
-        float selected = anchors[0];
         if (zoomingUp) {
+            float selected = anchors[0];
             for (float a : anchors) {
                 if (targetZoom + ANCHOR_EPSILON >= a) {
                     selected = a;
@@ -494,18 +515,30 @@ public final class HybridZoomCoordinator {
             }
             return selected;
         }
-        // Zooming down: keep current higher anchor until target drops below anchor * hysteresis.
-        for (float a : anchors) {
-            float threshold = (Math.abs(a - previousAnchor) <= ANCHOR_EPSILON)
-                    ? a * DOWN_SWITCH_HYSTERESIS
-                    : a;
-            if (targetZoom >= threshold) {
-                selected = a;
-            } else {
+        // Zooming down: pre-switch to the wider anchor slightly before targetZoom hits the
+        // current anchor (gives HAL 2-3 frames of head start so gpuCrop stays >= 1.0f with no
+        // freeze at lens handoff or reversal). Keep 4K->720p crop <= ~3.15x for clarity.
+        int curIdx = 0;
+        for (int i = 0; i < anchors.length; i++) {
+            if (Math.abs(anchors[i] - previousAnchor) <= ANCHOR_EPSILON) {
+                curIdx = i;
                 break;
             }
+            if (anchors[i] <= previousAnchor) {
+                curIdx = i;
+            }
         }
-        return selected;
+        if (curIdx > 0) {
+            float curAnchor = anchors[curIdx];
+            float widerAnchor = anchors[curIdx - 1];
+            boolean canPreSwitch = (targetZoom <= curAnchor * DOWN_PRESWITCH_FACTOR)
+                    && (targetZoom / widerAnchor <= 3.15f);
+            boolean mustSwitch = targetZoom < curAnchor - ANCHOR_EPSILON;
+            if (canPreSwitch || mustSwitch) {
+                return widerAnchor;
+            }
+        }
+        return anchors[curIdx];
     }
 
     private int findExactMetadataIndex(long sensorTimestampNs) {

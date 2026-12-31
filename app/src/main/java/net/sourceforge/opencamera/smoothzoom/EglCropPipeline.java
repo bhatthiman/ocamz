@@ -56,13 +56,14 @@ public final class EglCropPipeline {
     private static final String VERTEX_SHADER =
             "uniform mat4 uTexMatrix;\n" +
             "uniform float uUvScale;\n" +
+            "uniform vec2 uAspectCrop;\n" +
             "attribute vec4 aPosition;\n" +
             "attribute vec4 aTexCoord;\n" +
             "varying vec2 vCropUv;\n" +
             "varying vec2 vTexCoord;\n" +
             "void main() {\n" +
             "    gl_Position = aPosition;\n" +
-            "    vec2 centered = (aTexCoord.xy - vec2(0.5)) * uUvScale + vec2(0.5);\n" +
+            "    vec2 centered = (aTexCoord.xy - vec2(0.5)) * (uUvScale * uAspectCrop) + vec2(0.5);\n" +
             "    vCropUv = centered;\n" +
             "    vTexCoord = (uTexMatrix * vec4(centered, 0.0, 1.0)).xy;\n" +
             "}\n";
@@ -150,6 +151,7 @@ public final class EglCropPipeline {
     private int program = 0;
     private int uTexMatrixLoc = -1;
     private int uUvScaleLoc = -1;
+    private int uAspectCropLoc = -1;
     private int uSampleStepLoc = -1;
     private int uFilterBlendLoc = -1;
     private int aPositionLoc = -1;
@@ -432,11 +434,28 @@ public final class EglCropPipeline {
         GLES20.glViewport(0, 0, viewW, viewH);
         GLES20.glUseProgram(program);
 
+        // Compute center-crop aspect ratio correction accounting for whether stMatrix swaps U/V.
+        boolean rotated90 = Math.abs(stMatrix[1]) > 0.5f || Math.abs(stMatrix[4]) > 0.5f;
+        float effSrcW = rotated90 ? (float) srcHeight : (float) srcWidth;
+        float effSrcH = rotated90 ? (float) srcWidth : (float) srcHeight;
+        float effSrcAspect = effSrcW / effSrcH;
+        float viewAspect = (float) viewW / (float) viewH;
+        float aspectCropX = 1.0f;
+        float aspectCropY = 1.0f;
+        if (effSrcAspect > viewAspect * 1.001f) {
+            // Source is wider than destination viewport: crop horizontally.
+            aspectCropX = viewAspect / effSrcAspect;
+        } else if (viewAspect > effSrcAspect * 1.001f) {
+            // Source is taller than destination viewport: crop vertically.
+            aspectCropY = effSrcAspect / viewAspect;
+        }
+
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
 
         GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0);
         GLES20.glUniform1f(uUvScaleLoc, uvScale);
+        GLES20.glUniform2f(uAspectCropLoc, aspectCropX, aspectCropY);
         GLES20.glUniform2f(uSampleStepLoc, sampleStepX, sampleStepY);
         GLES20.glUniform1f(uFilterBlendLoc, filterBlend);
 
@@ -521,6 +540,7 @@ public final class EglCropPipeline {
 
         uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix");
         uUvScaleLoc = GLES20.glGetUniformLocation(program, "uUvScale");
+        uAspectCropLoc = GLES20.glGetUniformLocation(program, "uAspectCrop");
         uSampleStepLoc = GLES20.glGetUniformLocation(program, "uSampleStep");
         uFilterBlendLoc = GLES20.glGetUniformLocation(program, "uFilterBlend");
         aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition");

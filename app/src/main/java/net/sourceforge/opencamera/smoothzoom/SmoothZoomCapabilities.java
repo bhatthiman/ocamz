@@ -196,8 +196,8 @@ public final class SmoothZoomCapabilities {
         final int maxW = 3840;
         final int maxH = 2160;
 
-        Size bestMatch = null;
-        long bestArea = -1L;
+        Size exactMatch = null;
+        long exactArea = -1L;
         Size fallbackMatch = null;
         long fallbackArea = -1L;
 
@@ -208,17 +208,17 @@ public final class SmoothZoomCapabilities {
             if (w > maxW || h > maxH) continue;
             long area = (long) w * (long) h;
             float aspect = (float) w / (float) h;
-            if (Math.abs(aspect - targetAspect) < 0.03f) {
-                if (area > bestArea) {
-                    bestArea = area;
-                    bestMatch = s;
+            if (Math.abs(aspect - targetAspect) < 0.015f) {
+                if (area > exactArea) {
+                    exactArea = area;
+                    exactMatch = s;
                 }
             } else if (area > fallbackArea) {
                 fallbackArea = area;
                 fallbackMatch = s;
             }
         }
-        return bestMatch != null ? bestMatch : fallbackMatch;
+        return exactMatch != null ? exactMatch : fallbackMatch;
     }
 
     private static Range<Integer> pickFixedFpsRange(Range<Integer>[] ranges, int targetFps) {

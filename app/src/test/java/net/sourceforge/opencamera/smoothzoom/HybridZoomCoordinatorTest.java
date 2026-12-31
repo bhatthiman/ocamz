@@ -181,4 +181,61 @@ public final class HybridZoomCoordinatorTest {
         }
         assertTrue("expected <= 2 switches, got " + switches, switches <= 2);
     }
+
+    @Test
+    public void testReversalPreSwitchAndZeroFreeze() {
+        AutoZoomProfile profile = AutoZoomProfile.defaultProfile(); // 200ms pre, 5s in, 500ms hold, 5s out
+        HybridZoomCoordinator.OpticalAnchor[] anchors = {
+                new HybridZoomCoordinator.OpticalAnchor(0.6f, "UW", "2"),
+                new HybridZoomCoordinator.OpticalAnchor(1.0f, "W", "0"),
+                new HybridZoomCoordinator.OpticalAnchor(3.0f, "T", "3")
+        };
+        HybridZoomCoordinator coord = new HybridZoomCoordinator(profile, 0.6f, 10.0f, anchors);
+
+        long tNs = 1_000_000_000L;
+        final long frameStepNs = 33_333_333L;
+        coord.start(tNs);
+
+        Deque<Float> halPipe = new ArrayDeque<>();
+        float pendingOptical = 0.6f;
+        for (int i = 0; i < 3; i++) halPipe.addLast(pendingOptical);
+
+        for (int f = 0; f < 340; f++) {
+            tNs += frameStepNs;
+            float delivered = halPipe.removeFirst();
+            coord.recordCaptureResult(tNs, delivered, "x", 1f);
+            HybridZoomCoordinator.FrameZoomDecision d = coord.onFrame(tNs);
+            if (d.opticalAnchorChanged) pendingOptical = d.requestedOpticalAnchor;
+            halPipe.addLast(pendingOptical);
+
+            if (d.phase == HybridZoomCoordinator.Phase.ZOOM_OUT) {
+                // Thanks to HOLD tail + 1.08x downward pre-switch, effective zoom tracks target smoothly!
+                assertEquals("reversal zoom tracking at frame " + f,
+                        d.targetZoom, d.actualFrameZoom * d.gpuCropZoom, 1e-3f);
+            }
+            if (d.phase == HybridZoomCoordinator.Phase.DONE) break;
+        }
+    }
+
+    @Test
+    public void testDroppedFrameDtClamp() {
+        AutoZoomProfile profile = new AutoZoomProfile.Builder()
+                .setPrerollMs(0L)
+                .setZoomInMs(1000L)
+                .setHoldMs(0L)
+                .setZoomOutMs(1000L)
+                .build();
+        HybridZoomCoordinator coord = new HybridZoomCoordinator(profile, 1.0f, 3.0f, null);
+        long t = 0L;
+        coord.start(t);
+        coord.recordCaptureResult(t, 1.0f, "0", 1f);
+        HybridZoomCoordinator.FrameZoomDecision d0 = coord.onFrame(t);
+
+        // Simulate a 200ms HAL frame drop stall; elapsed time must clamp to <= 50ms (progress <= 0.05).
+        t += 200_000_000L;
+        coord.recordCaptureResult(t, 1.0f, "0", 1f);
+        HybridZoomCoordinator.FrameZoomDecision d1 = coord.onFrame(t);
+        assertTrue("dt clamped progress <= 0.051, got " + d1.phaseProgress, d1.phaseProgress <= 0.051f);
+        assertTrue("advanced cleanly past start", d1.targetZoom >= d0.targetZoom);
+    }
 }

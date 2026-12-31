@@ -71,6 +71,7 @@ import android.hardware.camera2.CameraExtensionCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.location.Location;
 import android.media.CamcorderProfile;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.preference.PreferenceManager;
@@ -225,6 +226,8 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private Handler smooth_zoom_tier1_handler;
     private Runnable smooth_zoom_tier1_runnable;
     private boolean smooth_zoom_fell_back_to_tier1;
+    private HandlerThread smooth_zoom_cmd_thread;
+    private Handler smooth_zoom_cmd_handler;
     private boolean video_restart_on_max_filesize;
     private static final long min_safe_restart_video_time = 1000; // if the remaining max time after restart is less than this, don't restart
     /** Stores the file (or similar) to record a video.
@@ -9360,6 +9363,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
 
             videoFileInfo = info;
             final Handler mainHandler = new Handler(Looper.getMainLooper());
+            final Handler cmdHandler = ensureSmoothZoomCmdHandler();
             final HybridZoomCoordinator coord = new HybridZoomCoordinator(
                     szProfile, caps.minZoomRatio, caps.maxZoomRatio, caps.opticalAnchors);
             smooth_zoom_coordinator = coord;
@@ -9374,8 +9378,9 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     szProfile.autoStopOnComplete,
                     new EglCropPipeline.FrameListener() {
                         @Override
-                        public void onOpticalAnchorChanged(float newAnchorRatio) {
-                            cc2.setZoomRatioDirect(newAnchorRatio);
+                        public void onOpticalAnchorChanged(final float newAnchorRatio) {
+                            cmdHandler.removeCallbacksAndMessages(null);
+                            cmdHandler.post(() -> cc2.setZoomRatioDirect(newAnchorRatio));
                         }
 
                         @Override
@@ -9470,6 +9475,9 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         smooth_zoom_owns_preview_wrapper = false;
         if( cameraSurface instanceof MyTextureView ) {
             MyTextureView tv = (MyTextureView) cameraSurface;
+            // Reset Open Camera's previous preview matrix so EglCropPipeline's uAspectCrop
+            // controls aspect ratio directly without double-stretching.
+            tv.setTransform(new Matrix());
             SurfaceTexture st = tv.getSurfaceTexture();
             if( st != null ) {
                 Surface s = new Surface(st);
@@ -9486,6 +9494,32 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 smooth_zoom_owns_preview_wrapper = false;
                 pipeline.setPreviewSurface(s, sv.getWidth(), sv.getHeight());
             }
+        }
+    }
+
+    private Handler ensureSmoothZoomCmdHandler() {
+        if( smooth_zoom_cmd_thread == null || !smooth_zoom_cmd_thread.isAlive() ) {
+            smooth_zoom_cmd_thread = new HandlerThread("SmoothZoomCamCmd");
+            smooth_zoom_cmd_thread.start();
+            smooth_zoom_cmd_handler = new Handler(smooth_zoom_cmd_thread.getLooper());
+        }
+        return smooth_zoom_cmd_handler;
+    }
+
+    private void stopSmoothZoomCmdHandler() {
+        if( smooth_zoom_cmd_handler != null ) {
+            smooth_zoom_cmd_handler.removeCallbacksAndMessages(null);
+            smooth_zoom_cmd_handler = null;
+        }
+        if( smooth_zoom_cmd_thread != null ) {
+            smooth_zoom_cmd_thread.quitSafely();
+            try {
+                smooth_zoom_cmd_thread.join(500);
+            }
+            catch(InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            smooth_zoom_cmd_thread = null;
         }
     }
 
@@ -9549,6 +9583,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     }
 
     private void cleanupSmoothZoomObjects(boolean clearSession) {
+        stopSmoothZoomCmdHandler();
         if( clearSession && camera_controller instanceof CameraController2 ) {
             ((CameraController2) camera_controller).clearSmoothZoomSession();
         }
@@ -9595,6 +9630,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         Log.i(TAG, "Starting Tier 1 Smooth Zoom ramp [" + zMin + "x .. " + zMax + "x]");
 
         final long startNs = SystemClock.elapsedRealtimeNanos();
+        final Handler cmdHandler = ensureSmoothZoomCmdHandler();
         final Handler handler = new Handler(Looper.getMainLooper());
         smooth_zoom_tier1_handler = handler;
         smooth_zoom_tier1_runnable = new Runnable() {
@@ -9605,7 +9641,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     return;
                 }
                 long elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L;
-                float targetZoom;
+                final float targetZoom;
                 String phaseLabel;
                 if( elapsedMs < szProfile.prerollMs ) {
                     targetZoom = zMin;
@@ -9627,19 +9663,21 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     phaseLabel = "OUT";
                 }
                 else {
-                    cc2.setZoomRatioDirect(zMin);
+                    cmdHandler.removeCallbacksAndMessages(null);
+                    cmdHandler.post(() -> cc2.setZoomRatioDirect(zMin));
                     smooth_zoom_status_text = null;
                     if( szProfile.autoStopOnComplete ) {
                         stopVideo(false);
                     }
                     return;
                 }
-                cc2.setZoomRatioDirect(targetZoom);
+                cmdHandler.removeCallbacksAndMessages(null);
+                cmdHandler.post(() -> cc2.setZoomRatioDirect(targetZoom));
                 smooth_zoom_status_text = String.format(Locale.US, "Smooth Zoom (T1): %s %.2fx", phaseLabel, targetZoom);
-                handler.postDelayed(this, 16L);
+                handler.postDelayed(this, 33L);
             }
         };
-        cc2.setZoomRatioDirect(zMin);
+        cmdHandler.post(() -> cc2.setZoomRatioDirect(zMin));
         handler.post(smooth_zoom_tier1_runnable);
     }
 
@@ -9650,6 +9688,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         smooth_zoom_tier1_handler = null;
         smooth_zoom_tier1_runnable = null;
         if( !smooth_zoom_active ) {
+            stopSmoothZoomCmdHandler();
             smooth_zoom_status_text = null;
         }
     }
