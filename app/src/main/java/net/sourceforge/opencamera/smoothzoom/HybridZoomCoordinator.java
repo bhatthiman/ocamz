@@ -126,6 +126,7 @@ public final class HybridZoomCoordinator {
 
     private Phase phase = Phase.IDLE;
     private long phaseStartNs = 0L;
+    private boolean needsPhaseStartAnchor = false;
     private float currentOpticalAnchor;
     private float lastGpuCropZoom = 1.0f;
     private boolean hasLastGpuCropZoom = false;
@@ -255,6 +256,7 @@ public final class HybridZoomCoordinator {
     /** Arms the sweep at zMin and enters PREROLL (or ZOOM_IN if prerollMs == 0). */
     public synchronized void start(long nowNs) {
         this.phaseStartNs = nowNs;
+        this.needsPhaseStartAnchor = true;
         this.hasLastGpuCropZoom = false;
         this.lastGpuCropZoom = 1.0f;
         this.currentOpticalAnchor = selectInitialAnchor();
@@ -268,6 +270,7 @@ public final class HybridZoomCoordinator {
     /** Cancels any active sweep and resets back to IDLE at zMin. */
     public synchronized void cancel() {
         this.phase = Phase.IDLE;
+        this.needsPhaseStartAnchor = false;
         this.hasLastGpuCropZoom = false;
         this.lastGpuCropZoom = 1.0f;
         this.currentOpticalAnchor = selectInitialAnchor();
@@ -314,6 +317,10 @@ public final class HybridZoomCoordinator {
      * the exact optical anchor request plus latency-compensated GLSL crop factor.
      */
     public synchronized FrameZoomDecision onFrame(long frameTimestampNs) {
+        if (needsPhaseStartAnchor && (phase == Phase.PREROLL || phase == Phase.ZOOM_IN)) {
+            phaseStartNs = frameTimestampNs;
+            needsPhaseStartAnchor = false;
+        }
         float targetZoom = zMin;
         float progress = 0f;
         boolean zoomingUp = true;

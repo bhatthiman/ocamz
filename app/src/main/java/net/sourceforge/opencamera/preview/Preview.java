@@ -224,6 +224,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private long smooth_zoom_last_ui_update_ms;
     private Handler smooth_zoom_tier1_handler;
     private Runnable smooth_zoom_tier1_runnable;
+    private boolean smooth_zoom_fell_back_to_tier1;
     private boolean video_restart_on_max_filesize;
     private static final long min_safe_restart_video_time = 1000; // if the remaining max time after restart is less than this, don't restart
     /** Stores the file (or similar) to record a video.
@@ -6085,14 +6086,28 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         test_started_next_output_file = false;
         nextVideoFileInfo = null;
         final VideoProfile profile = getVideoProfile();
-        if( !max_filesize_restart && camera_controller instanceof CameraController2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ) {
+        smooth_zoom_fell_back_to_tier1 = false;
+        if( !max_filesize_restart ) {
             AutoZoomProfile szProfile = buildSmoothZoomProfile(profile);
-            if( szProfile.mode == AutoZoomProfile.Mode.HYBRID_4K_CROP
-                    || szProfile.mode == AutoZoomProfile.Mode.SINGLE_LENS_CROP ) {
-                if( startSmoothZoomRecording(profile, szProfile) ) {
-                    return;
+            if( szProfile.mode != AutoZoomProfile.Mode.OFF ) {
+                if( !(camera_controller instanceof CameraController2) ) {
+                    Log.w(TAG, "Smooth Auto-Zoom requires Camera2 API");
+                    showToast(null, "Smooth Auto-Zoom needs Camera2 API (Settings > Camera API)");
                 }
-                // Probe/init declined or unsupported -> fall through to MediaRecorder (+ Tier 1 ramp).
+                else if( szProfile.mode == AutoZoomProfile.Mode.HYBRID_4K_CROP
+                        || szProfile.mode == AutoZoomProfile.Mode.SINGLE_LENS_CROP ) {
+                    if( Build.VERSION.SDK_INT < Build.VERSION_CODES.O ) {
+                        smooth_zoom_fell_back_to_tier1 = true;
+                        showToast(null, "Smooth Zoom: using Camera2 ramp (Android < 8)");
+                    }
+                    else if( startSmoothZoomRecording(profile, szProfile) ) {
+                        return;
+                    }
+                    else {
+                        // Ensure videoRecordingStarted() runs the Tier 1 Camera2 zoom ramp instead of recording unzoomed.
+                        smooth_zoom_fell_back_to_tier1 = true;
+                    }
+                }
             }
         }
         VideoFileInfo info = createVideoFile(profile.fileExtension);
@@ -6363,7 +6378,8 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         applicationInterface.startedVideo();
         if( !max_filesize_restart && camera_controller instanceof CameraController2 ) {
             AutoZoomProfile szProfile = buildSmoothZoomProfile(getVideoProfile());
-            if( szProfile.mode == AutoZoomProfile.Mode.STANDARD_CAMERA2_FALLBACK ) {
+            if( szProfile.mode == AutoZoomProfile.Mode.STANDARD_CAMERA2_FALLBACK || smooth_zoom_fell_back_to_tier1 ) {
+                smooth_zoom_fell_back_to_tier1 = false;
                 startTier1SmoothZoomRamp(szProfile);
             }
         }
@@ -9299,19 +9315,17 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         try {
             caps = SmoothZoomCapabilities.probe(
                     manager, logicalId, szProfile.outputWidth, szProfile.outputHeight, szProfile.fps);
-            if( MyDebug.LOG ) {
-                Log.d(TAG, "SmoothZoom probe: " + caps.toDiagnosticString());
-            }
+            Log.i(TAG, "SmoothZoom probe: " + caps.toDiagnosticString());
         }
         catch(Exception e) {
-            MyDebug.logStackTrace(TAG, "SmoothZoom probe failed; falling back", e);
+            Log.e(TAG, "SmoothZoom probe failed; falling back to Tier 1", e);
+            showToast(null, "Smooth Zoom fallback (probe: " + e.getClass().getSimpleName() + ")");
             return false;
         }
 
         if( !caps.canUseTier2(szProfile.outputWidth, szProfile.outputHeight) ) {
-            if( MyDebug.LOG ) {
-                Log.d(TAG, "Device cannot run Tier 2 at requested output size; falling back");
-            }
+            Log.w(TAG, "Device cannot run Tier 2 at requested output size; falling back to Tier 1");
+            showToast(null, "Smooth Zoom fallback (no suitable stream)");
             return false;
         }
 
@@ -9387,7 +9401,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
 
                         @Override
                         public void onError(Exception e) {
-                            MyDebug.logStackTrace(TAG, "EglCropPipeline error", e);
+                            Log.e(TAG, "EglCropPipeline error", e);
                             mainHandler.post(() -> {
                                 if( smooth_zoom_active ) {
                                     stopVideo(false);
@@ -9398,7 +9412,6 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             smooth_zoom_pipeline = pipeline;
 
             Surface cameraInputSurface = pipeline.start();
-            attachPreviewSurfaceToPipeline(pipeline);
 
             int orientationHint = getVideoRotationHint();
             VideoCropRecorder recorder = new VideoCropRecorder(szProfile, muxerPfd, orientationHint);
@@ -9414,6 +9427,9 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     szProfile.lockAeDuringSweep,
                     coord.getCurrentOpticalAnchor());
 
+            // Attach preview surface AFTER Camera2 disconnects from TextureView to avoid EGL_BAD_ALLOC.
+            attachPreviewSurfaceToPipeline(pipeline);
+
             pipeline.startRecording(encoderSurface);
             long startTsNs = caps.timestampSourceRealtime
                     ? SystemClock.elapsedRealtimeNanos()
@@ -9425,11 +9441,17 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             video_start_time_set = true;
             video_time_last_maxfilesize_restart = 0;
             video_recorder_is_paused = false;
+            Log.i(TAG, "Tier 2 Smooth Auto-Zoom started: " + caps.sourceStreamSize
+                    + " -> " + szProfile.outputWidth + "x" + szProfile.outputHeight
+                    + " [" + coord.getMinZoom() + "x.." + coord.getMaxZoom() + "x]");
             applicationInterface.startedVideo();
             return true;
         }
         catch(Exception e) {
-            MyDebug.logStackTrace(TAG, "Failed to start Tier 2 smooth zoom recording", e);
+            Log.e(TAG, "Failed to start Tier 2 smooth zoom recording; falling back to Tier 1", e);
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            if( msg.length() > 60 ) msg = msg.substring(0, 60);
+            showToast(null, "Tier 2 fallback -> T1: " + msg);
             if( ownedFilePfd != null ) {
                 try { ownedFilePfd.close(); } catch(IOException ignored) {}
             }
@@ -9439,7 +9461,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             videoFileInfo = new VideoFileInfo();
             applicationInterface.cameraInOperation(false, true);
             reconnectCamera(false);
-            return false; // allow MediaRecorder fallback
+            return false; // allow MediaRecorder fallback + Tier 1 zoom ramp
         }
     }
 
@@ -9551,11 +9573,15 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private void startTier1SmoothZoomRamp(final AutoZoomProfile szProfile) {
         stopTier1SmoothZoomRamp();
         if( !(camera_controller instanceof CameraController2) || !supportsZoom() ) {
+            Log.w(TAG, "Tier 1 Smooth Zoom skipped: camera2=" + (camera_controller instanceof CameraController2) + " supportsZoom=" + supportsZoom());
+            showToast(null, "Smooth Zoom unavailable (Camera2/zoom unsupported)");
             return;
         }
         final CameraController2 cc2 = (CameraController2) camera_controller;
         List<Integer> ratios = this.zoom_ratios;
         if( ratios == null || ratios.size() < 2 ) {
+            Log.w(TAG, "Tier 1 Smooth Zoom skipped: zoom_ratios empty");
+            showToast(null, "Smooth Zoom unavailable (no zoom ratios)");
             return;
         }
         final float hwMin = ratios.get(0) / 100.0f;
@@ -9566,6 +9592,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         final float zMax = szProfile.maxZoomOverride > 0f
                 ? HybridZoomCoordinator.clamp(szProfile.maxZoomOverride, zMin, hwMax)
                 : Math.min(hwMax, Math.max(zMin * 3.0f, 3.0f));
+        Log.i(TAG, "Starting Tier 1 Smooth Zoom ramp [" + zMin + "x .. " + zMax + "x]");
 
         final long startNs = SystemClock.elapsedRealtimeNanos();
         final Handler handler = new Handler(Looper.getMainLooper());

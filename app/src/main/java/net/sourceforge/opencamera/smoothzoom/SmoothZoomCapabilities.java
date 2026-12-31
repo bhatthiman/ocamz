@@ -101,11 +101,15 @@ public final class SmoothZoomCapabilities {
         float minZoom = 1.0f;
         float maxZoom = 1.0f;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Range<Float> zoomRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-            if (zoomRange != null) {
-                hasZoomRatio = true;
-                minZoom = zoomRange.getLower();
-                maxZoom = zoomRange.getUpper();
+            try {
+                Range<Float> zoomRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if (zoomRange != null) {
+                    hasZoomRatio = true;
+                    minZoom = zoomRange.getLower();
+                    maxZoom = zoomRange.getUpper();
+                }
+            } catch (AssertionError | Exception ignored) {
+                // Known OEM bug on some Samsung Galaxy A / Nokia devices.
             }
         }
         if (!hasZoomRatio) {

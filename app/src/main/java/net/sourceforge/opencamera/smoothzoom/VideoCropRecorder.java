@@ -88,22 +88,54 @@ public final class VideoCropRecorder {
         videoInputSurface = videoEncoder.createInputSurface();
         videoEncoder.start();
 
-        // 2. Optional AAC audio encoder + AudioRecord
+        // 2. Optional AAC audio encoder + AudioRecord (with stereo -> mono fallback)
         expectsAudio = profile.recordAudio;
+        int actualAudioStereoChannels = profile.audioStereo ? 2 : 1;
         if (expectsAudio) {
             int channelConfig = profile.audioStereo
                     ? AudioFormat.CHANNEL_IN_STEREO
                     : AudioFormat.CHANNEL_IN_MONO;
-            int channelCount = profile.audioStereo ? 2 : 1;
             int minBuf = AudioRecord.getMinBufferSize(
                     profile.audioSampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT);
+            if (minBuf <= 0 && profile.audioStereo) {
+                Log.w(TAG, "Stereo AudioRecord unsupported; falling back to mono");
+                channelConfig = AudioFormat.CHANNEL_IN_MONO;
+                actualAudioStereoChannels = 1;
+                minBuf = AudioRecord.getMinBufferSize(
+                        profile.audioSampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT);
+            }
             if (minBuf <= 0) {
                 throw new IOException("AudioRecord.getMinBufferSize failed: " + minBuf);
             }
             int bufferSize = Math.max(minBuf * 2, 4096);
 
+            audioRecord = new AudioRecord(
+                    MediaRecorder.AudioSource.CAMCORDER,
+                    profile.audioSampleRate,
+                    channelConfig,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize);
+            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED && actualAudioStereoChannels == 2) {
+                Log.w(TAG, "Stereo AudioRecord failed to init; retrying mono");
+                try { audioRecord.release(); } catch (Exception ignored) {}
+                channelConfig = AudioFormat.CHANNEL_IN_MONO;
+                actualAudioStereoChannels = 1;
+                minBuf = AudioRecord.getMinBufferSize(
+                        profile.audioSampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT);
+                bufferSize = Math.max(minBuf * 2, 4096);
+                audioRecord = new AudioRecord(
+                        MediaRecorder.AudioSource.CAMCORDER,
+                        profile.audioSampleRate,
+                        channelConfig,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufferSize);
+            }
+            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+                throw new IOException("AudioRecord failed to initialize");
+            }
+
             MediaFormat audioFormat = MediaFormat.createAudioFormat(
-                    MediaFormat.MIMETYPE_AUDIO_AAC, profile.audioSampleRate, channelCount);
+                    MediaFormat.MIMETYPE_AUDIO_AAC, profile.audioSampleRate, actualAudioStereoChannels);
             audioFormat.setInteger(
                     MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
             audioFormat.setInteger(MediaFormat.KEY_BIT_RATE, profile.audioBitrate);
@@ -112,16 +144,6 @@ public final class VideoCropRecorder {
             audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
             audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             audioEncoder.start();
-
-            audioRecord = new AudioRecord(
-                    MediaRecorder.AudioSource.CAMCORDER,
-                    profile.audioSampleRate,
-                    channelConfig,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize);
-            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                throw new IOException("AudioRecord failed to initialize");
-            }
         }
 
         // 3. Shared MediaMuxer writing to Scoped Storage / SAF ParcelFileDescriptor
@@ -135,7 +157,7 @@ public final class VideoCropRecorder {
         videoDrainThread.start();
 
         if (expectsAudio) {
-            final int bytesPerFrame = (profile.audioStereo ? 2 : 1) * 2; // 16-bit PCM
+            final int bytesPerFrame = actualAudioStereoChannels * 2; // 16-bit PCM
             audioDrainThread = new Thread(this::drainAudioLoop, "SmoothZoomAudioDrain");
             audioDrainThread.start();
             audioCaptureThread = new Thread(
