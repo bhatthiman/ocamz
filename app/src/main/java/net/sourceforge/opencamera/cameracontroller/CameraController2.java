@@ -288,6 +288,11 @@ public class CameraController2 extends CameraController {
     private volatile HybridZoomCoordinator smooth_zoom_coordinator;
     private Surface smooth_zoom_surface;
     private boolean smooth_zoom_settings_override_zoom;
+    private volatile boolean smooth_zoom_tier1_active;
+    private volatile boolean smooth_zoom_tier1_disable_eis;
+    private volatile Range<Integer> smooth_zoom_tier1_fixed_fps;
+    private volatile String smooth_zoom_active_physical_id;
+    private volatile float smooth_zoom_actual_ratio = -1.0f;
 
     private int preview_width;
     private int preview_height;
@@ -7646,6 +7651,23 @@ public class CameraController2 extends CameraController {
             previewIsVideoMode = true;
             previewBuilder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
             camera_settings.setupBuilder(previewBuilder, false);
+            if( smooth_zoom_tier1_active ) {
+                if( smooth_zoom_tier1_fixed_fps != null ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, smooth_zoom_tier1_fixed_fps);
+                }
+                if( smooth_zoom_tier1_disable_eis ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                    if( supports_optical_stabilization ) {
+                        previewBuilder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON);
+                    }
+                }
+                if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+                    camera_settings.setControlZoomRatio(previewBuilder);
+                    if( smooth_zoom_settings_override_zoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ) {
+                        previewBuilder.set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE, CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM);
+                    }
+                }
+            }
             /*if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && use_autoframing ) {
                 previewBuilder.set(CaptureRequest.CONTROL_AUTOFRAMING, CaptureRequest.CONTROL_AUTOFRAMING_ON); // test
             }*/
@@ -7661,12 +7683,35 @@ public class CameraController2 extends CameraController {
         return this.cameraIdS;
     }
 
+    public String getPhysicalCameraIdS() {
+        return this.cameraIdSPhysical;
+    }
+
     public void setSmoothZoomCoordinator(HybridZoomCoordinator coordinator) {
         this.smooth_zoom_coordinator = coordinator;
     }
 
     public void setSmoothZoomSettingsOverrideZoom(boolean supported) {
         this.smooth_zoom_settings_override_zoom = supported;
+    }
+
+    public void setSmoothZoomTier1Options(boolean active, boolean disableEis, boolean settingsOverrideZoom, Range<Integer> fixedFps) {
+        this.smooth_zoom_tier1_active = active;
+        this.smooth_zoom_tier1_disable_eis = active && disableEis;
+        this.smooth_zoom_settings_override_zoom = active && settingsOverrideZoom;
+        this.smooth_zoom_tier1_fixed_fps = active ? fixedFps : null;
+        if( !active ) {
+            this.smooth_zoom_active_physical_id = null;
+            this.smooth_zoom_actual_ratio = -1.0f;
+        }
+    }
+
+    public String getSmoothZoomActivePhysicalId() {
+        return this.smooth_zoom_active_physical_id;
+    }
+
+    public float getSmoothZoomActualRatio() {
+        return this.smooth_zoom_actual_ratio;
     }
 
     /** Returns the raw hardware minimum zoom ratio from CONTROL_ZOOM_RATIO_RANGE (e.g. 0.5f). */
@@ -7805,6 +7850,11 @@ public class CameraController2 extends CameraController {
             smooth_zoom_surface = null;
             smooth_zoom_coordinator = null;
             smooth_zoom_settings_override_zoom = false;
+            smooth_zoom_tier1_active = false;
+            smooth_zoom_tier1_disable_eis = false;
+            smooth_zoom_tier1_fixed_fps = null;
+            smooth_zoom_active_physical_id = null;
+            smooth_zoom_actual_ratio = -1.0f;
             if( captureSession != null ) {
                 try {
                     captureSession.stopRepeating();
@@ -8163,7 +8213,7 @@ public class CameraController2 extends CameraController {
                 }
             }
             HybridZoomCoordinator szCoord = smooth_zoom_coordinator;
-            if( szCoord != null ) {
+            if( szCoord != null || smooth_zoom_tier1_active ) {
                 Long sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP);
                 Float actualZoom = null;
                 if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
@@ -8176,10 +8226,16 @@ public class CameraController2 extends CameraController {
                 if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ) {
                     physId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
                 }
-                Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
-                float expProd = (expNs != null && iso != null) ? (expNs * (float) iso) : -1.0f;
-                if( sensorTs != null ) {
+                String prevPhysId = smooth_zoom_active_physical_id;
+                smooth_zoom_active_physical_id = physId;
+                smooth_zoom_actual_ratio = actualZoom;
+                if( physId != null && !physId.equals(prevPhysId) ) {
+                    Log.i(TAG, "SmoothZoom active physical camera: " + prevPhysId + " -> " + physId + " (actualZoom=" + actualZoom + ")");
+                }
+                if( szCoord != null && sensorTs != null ) {
+                    Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                    Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+                    float expProd = (expNs != null && iso != null) ? (expNs * (float) iso) : -1.0f;
                     szCoord.recordCaptureResult(sensorTs, actualZoom, physId, expProd);
                 }
             }
