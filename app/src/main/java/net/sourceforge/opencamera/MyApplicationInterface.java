@@ -2453,6 +2453,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         }
 
         main_activity.setZoomSticky(false); // don't want the zoom to be sticky while recording video
+        main_activity.getMainUI().updateSmoothZoomButton();
     }
 
     @Override
@@ -2480,6 +2481,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         pauseVideoButton.setVisibility(View.GONE);
         View takePhotoVideoButton = main_activity.findViewById(R.id.take_photo_when_video_recording);
         takePhotoVideoButton.setVisibility(View.GONE);
+        main_activity.getMainUI().updateSmoothZoomButton();
         main_activity.getMainUI().setPauseVideoContentDescription(); // just to be safe
         main_activity.getMainUI().destroyPopup(); // as the available popup options change while recording video
         if( main_activity.getMainUI().isExposureUIOpen() ) {

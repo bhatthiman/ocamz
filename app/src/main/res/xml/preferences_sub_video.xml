@@ -124,6 +124,79 @@
         />
 
     <PreferenceCategory
+        android:key="preference_category_smooth_zoom"
+        android:title="@string/preference_category_smooth_zoom"
+        >
+
+        <ListPreference
+            android:key="preference_smooth_zoom_mode"
+            android:title="@string/preference_smooth_zoom_mode"
+            android:summary="@string/preference_smooth_zoom_mode_summary"
+            android:entries="@array/preference_smooth_zoom_mode_entries"
+            android:entryValues="@array/preference_smooth_zoom_mode_values"
+            android:defaultValue="tier1_fallback"
+            />
+
+        <ListPreference
+            android:key="preference_smooth_zoom_max"
+            android:title="@string/preference_smooth_zoom_max"
+            android:summary="@string/preference_smooth_zoom_max_summary"
+            android:entries="@array/preference_smooth_zoom_max_entries"
+            android:entryValues="@array/preference_smooth_zoom_max_values"
+            android:defaultValue="auto"
+            />
+
+        <ListPreference
+            android:key="preference_smooth_zoom_in_ms"
+            android:title="@string/preference_smooth_zoom_in_ms"
+            android:summary="@string/preference_smooth_zoom_in_ms_summary"
+            android:entries="@array/preference_smooth_zoom_duration_entries"
+            android:entryValues="@array/preference_smooth_zoom_duration_values"
+            android:defaultValue="5000"
+            />
+
+        <ListPreference
+            android:key="preference_smooth_zoom_hold_ms"
+            android:title="@string/preference_smooth_zoom_hold_ms"
+            android:summary="@string/preference_smooth_zoom_hold_ms_summary"
+            android:entries="@array/preference_smooth_zoom_hold_entries"
+            android:entryValues="@array/preference_smooth_zoom_hold_values"
+            android:defaultValue="500"
+            />
+
+        <ListPreference
+            android:key="preference_smooth_zoom_out_ms"
+            android:title="@string/preference_smooth_zoom_out_ms"
+            android:summary="@string/preference_smooth_zoom_out_ms_summary"
+            android:entries="@array/preference_smooth_zoom_duration_entries"
+            android:entryValues="@array/preference_smooth_zoom_duration_values"
+            android:defaultValue="5000"
+            />
+
+        <SwitchPreference
+            android:key="preference_smooth_zoom_auto_stop"
+            android:title="@string/preference_smooth_zoom_auto_stop"
+            android:summary="@string/preference_smooth_zoom_auto_stop_summary"
+            android:defaultValue="true"
+            />
+
+        <SwitchPreference
+            android:key="preference_smooth_zoom_disable_eis"
+            android:title="@string/preference_smooth_zoom_disable_eis"
+            android:summary="@string/preference_smooth_zoom_disable_eis_summary"
+            android:defaultValue="true"
+            />
+
+        <SwitchPreference
+            android:key="preference_smooth_zoom_lock_ae"
+            android:title="@string/preference_smooth_zoom_lock_ae"
+            android:summary="@string/preference_smooth_zoom_lock_ae_summary"
+            android:defaultValue="false"
+            />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory
         android:key="preference_category_video_debugging"
         android:title="@string/preference_category_debugging"
         >

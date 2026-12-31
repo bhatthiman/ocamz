@@ -391,4 +391,16 @@ public class PreferenceKeys {
     public static final String AddYPRToComments="preference_comment_ypr";
 
     public static final String GalleryPreferenceKey = "preference_gallery";
+
+    // Smooth Auto-Zoom (Tier 2 4K->720p sensor-crop & Tier 1 fallback)
+    public static final String SmoothZoomModePreferenceKey = "preference_smooth_zoom_mode";
+    public static final String SmoothZoomMaxPreferenceKey = "preference_smooth_zoom_max";
+    public static final String SmoothZoomInMsPreferenceKey = "preference_smooth_zoom_in_ms";
+    public static final String SmoothZoomHoldMsPreferenceKey = "preference_smooth_zoom_hold_ms";
+    public static final String SmoothZoomOutMsPreferenceKey = "preference_smooth_zoom_out_ms";
+    public static final String SmoothZoomAutoStopPreferenceKey = "preference_smooth_zoom_auto_stop";
+    public static final String SmoothZoomDisableEisPreferenceKey = "preference_smooth_zoom_disable_eis";
+    public static final String SmoothZoomLockAePreferenceKey = "preference_smooth_zoom_lock_ae";
+    public static final String SmoothZoomStartWidestPreferenceKey = "preference_smooth_zoom_start_widest";
+    public static final String SmoothZoomCurvePreferenceKey = "preference_smooth_zoom_curve";
 }

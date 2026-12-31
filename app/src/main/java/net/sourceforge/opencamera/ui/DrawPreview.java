@@ -2208,7 +2208,13 @@ public class DrawPreview {
                 }
             }
 
-            if( preview.supportsZoom() && show_zoom_pref && preview.isPreviewStarted() && !is_preview_paused ) {
+            String smooth_zoom_status = preview.getSmoothZoomStatusText();
+            if( smooth_zoom_status != null ) {
+                p.setTextSize(14 * scale_font + 0.5f); // convert sp to pixels
+                p.setTextAlign(Paint.Align.CENTER);
+                applicationInterface.drawTextWithBackground(canvas, p, smooth_zoom_status, Color.YELLOW, Color.BLACK, canvas.getWidth() / 2, text_base_y - text_y, MyApplicationInterface.Alignment.ALIGNMENT_BOTTOM, ybounds_text, MyApplicationInterface.Shadow.SHADOW_OUTLINE);
+            }
+            else if( preview.supportsZoom() && show_zoom_pref && preview.isPreviewStarted() && !is_preview_paused ) {
                 // don't show if preview not started - otherwise if we're not waiting on UI thread for preview to start (see wait_until_started in
                 // Preview and CameraController), we may see incorrect zoom being shown until preview has started, as in Preview.setupCamera() we only
                 // set the default zoom for CameraController once preview has started

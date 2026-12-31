@@ -2,6 +2,7 @@ package net.sourceforge.opencamera.cameracontroller;
 
 import net.sourceforge.opencamera.HDRProcessor;
 import net.sourceforge.opencamera.MyDebug;
+import net.sourceforge.opencamera.smoothzoom.HybridZoomCoordinator;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -284,6 +285,14 @@ public class CameraController2 extends CameraController {
     private Handler handler;
     private Executor executor;
     private Surface video_recorder_surface;
+    private volatile HybridZoomCoordinator smooth_zoom_coordinator;
+    private Surface smooth_zoom_surface;
+    private boolean smooth_zoom_settings_override_zoom;
+    private volatile boolean smooth_zoom_tier1_active;
+    private volatile boolean smooth_zoom_tier1_disable_eis;
+    private volatile Range<Integer> smooth_zoom_tier1_fixed_fps;
+    private volatile String smooth_zoom_active_physical_id;
+    private volatile float smooth_zoom_actual_ratio = -1.0f;
 
     private int preview_width;
     private int preview_height;
@@ -5351,7 +5360,10 @@ public class CameraController2 extends CameraController {
         }
 
         try {
-            if( video_recorder != null ) {
+            if( smooth_zoom_surface != null ) {
+                closePictureImageReader();
+            }
+            else if( video_recorder != null ) {
                 if( supports_photo_video_recording && !want_video_high_speed && want_photo_video_recording ) {
                     createPictureImageReader();
                 }
@@ -5363,7 +5375,7 @@ public class CameraController2 extends CameraController {
                 // in some cases need to recreate picture imageReader and the texture default buffer size (e.g., see test testTakePhotoPreviewPaused())
                 createPictureImageReader();
             }
-            if( texture != null ) {
+            if( texture != null && smooth_zoom_surface == null ) {
                 // need to set the texture size
                 if( MyDebug.LOG )
                     Log.d(TAG, "set size of preview texture: " + preview_width + " x " + preview_height);
@@ -5461,12 +5473,17 @@ public class CameraController2 extends CameraController {
                         captureSession = session;
                         extensionSession = eSession;
                         has_session = true;
-                        previewBuilder.addTarget(surface_texture);
-                        if( video_recorder != null ) {
-                            if( MyDebug.LOG ) {
-                                Log.d(TAG, "add video recorder surface to previewBuilder: " + video_recorder_surface);
+                        if( smooth_zoom_surface != null ) {
+                            previewBuilder.addTarget(smooth_zoom_surface);
+                        }
+                        else {
+                            previewBuilder.addTarget(surface_texture);
+                            if( video_recorder != null ) {
+                                if( MyDebug.LOG ) {
+                                    Log.d(TAG, "add video recorder surface to previewBuilder: " + video_recorder_surface);
+                                }
+                                previewBuilder.addTarget(video_recorder_surface);
                             }
-                            previewBuilder.addTarget(video_recorder_surface);
                         }
                         try {
                             setRepeatingRequest();
@@ -5569,8 +5586,11 @@ public class CameraController2 extends CameraController {
             Surface preview_surface;
             List<Surface> surfaces;
             synchronized( background_camera_lock ) {
-                preview_surface = getPreviewSurface();
-                if( video_recorder != null ) {
+                preview_surface = smooth_zoom_surface != null ? smooth_zoom_surface : getPreviewSurface();
+                if( smooth_zoom_surface != null ) {
+                    surfaces = Collections.singletonList(smooth_zoom_surface);
+                }
+                else if( video_recorder != null ) {
                     if( supports_photo_video_recording && !want_video_high_speed && want_photo_video_recording ) {
                         surfaces = Arrays.asList(preview_surface, video_recorder_surface, imageReader.getSurface());
                     }
@@ -7631,6 +7651,23 @@ public class CameraController2 extends CameraController {
             previewIsVideoMode = true;
             previewBuilder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
             camera_settings.setupBuilder(previewBuilder, false);
+            if( smooth_zoom_tier1_active ) {
+                if( smooth_zoom_tier1_fixed_fps != null ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, smooth_zoom_tier1_fixed_fps);
+                }
+                if( smooth_zoom_tier1_disable_eis ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                    if( supports_optical_stabilization ) {
+                        previewBuilder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON);
+                    }
+                }
+                if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+                    camera_settings.setControlZoomRatio(previewBuilder);
+                    if( smooth_zoom_settings_override_zoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ) {
+                        previewBuilder.set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE, CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM);
+                    }
+                }
+            }
             /*if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && use_autoframing ) {
                 previewBuilder.set(CaptureRequest.CONTROL_AUTOFRAMING, CaptureRequest.CONTROL_AUTOFRAMING_ON); // test
             }*/
@@ -7639,6 +7676,197 @@ public class CameraController2 extends CameraController {
         catch(CameraAccessException e) {
             MyDebug.logStackTrace(TAG, "failed to create capture request for video", e);
             throw new CameraControllerException();
+        }
+    }
+
+    public String getLogicalCameraIdS() {
+        return this.cameraIdS;
+    }
+
+    public String getPhysicalCameraIdS() {
+        return this.cameraIdSPhysical;
+    }
+
+    public void setSmoothZoomCoordinator(HybridZoomCoordinator coordinator) {
+        this.smooth_zoom_coordinator = coordinator;
+    }
+
+    public void setSmoothZoomSettingsOverrideZoom(boolean supported) {
+        this.smooth_zoom_settings_override_zoom = supported;
+    }
+
+    public void setSmoothZoomTier1Options(boolean active, boolean disableEis, boolean settingsOverrideZoom, Range<Integer> fixedFps) {
+        this.smooth_zoom_tier1_active = active;
+        this.smooth_zoom_tier1_disable_eis = active && disableEis;
+        this.smooth_zoom_settings_override_zoom = active && settingsOverrideZoom;
+        this.smooth_zoom_tier1_fixed_fps = active ? fixedFps : null;
+        if( !active ) {
+            this.smooth_zoom_active_physical_id = null;
+            this.smooth_zoom_actual_ratio = -1.0f;
+        }
+    }
+
+    public String getSmoothZoomActivePhysicalId() {
+        return this.smooth_zoom_active_physical_id;
+    }
+
+    public float getSmoothZoomActualRatio() {
+        return this.smooth_zoom_actual_ratio;
+    }
+
+    /** Returns the raw hardware minimum zoom ratio from CONTROL_ZOOM_RATIO_RANGE (e.g. 0.5f). */
+    public float getRawMinZoomRatio() {
+        if( characteristics != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+            try {
+                Range<Float> range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if( range != null && range.getLower() > 0.0f ) {
+                    return range.getLower();
+                }
+            }
+            catch(AssertionError | Exception ignored) {}
+        }
+        return (zoom_ratios != null && !zoom_ratios.isEmpty()) ? zoom_ratios.get(0) / 100.0f : 1.0f;
+    }
+
+    /** Returns the raw hardware maximum zoom ratio from CONTROL_ZOOM_RATIO_RANGE. */
+    public float getRawMaxZoomRatio() {
+        if( characteristics != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+            try {
+                Range<Float> range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if( range != null && range.getUpper() > 0.0f ) {
+                    return range.getUpper();
+                }
+            }
+            catch(AssertionError | Exception ignored) {}
+        }
+        if( characteristics != null ) {
+            Float maxDigital = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            if( maxDigital != null && maxDigital > 1.0f ) {
+                return maxDigital;
+            }
+        }
+        return (zoom_ratios != null && !zoom_ratios.isEmpty()) ? zoom_ratios.get(zoom_ratios.size() - 1) / 100.0f : 1.0f;
+    }
+
+    /**
+     * Directly updates CONTROL_ZOOM_RATIO on the repeating capture request without seekbar
+     * stickiness or UI thread hops. Uses CONTROL_SETTINGS_OVERRIDE_ZOOM on API 34+ only when enabled.
+     */
+    public void setZoomRatioDirect(float zoomRatio) {
+        synchronized( background_camera_lock ) {
+            if( captureSession == null || previewBuilder == null || camera == null ) {
+                return;
+            }
+            if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+                float minR = getRawMinZoomRatio();
+                float maxR = getRawMaxZoomRatio();
+                float clamped = HybridZoomCoordinator.clamp(zoomRatio, minR, maxR);
+                camera_settings.has_control_zoom_ratio = true;
+                camera_settings.control_zoom_ratio = clamped;
+                camera_settings.setControlZoomRatio(previewBuilder);
+                if( smooth_zoom_settings_override_zoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE, CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM);
+                }
+                try {
+                    setRepeatingRequest();
+                }
+                catch(CameraAccessException e) {
+                    MyDebug.logStackTrace(TAG, "setZoomRatioDirect failed", e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Starts a dedicated single-surface Camera2 TEMPLATE_RECORD capture session targeting the
+     * 4K EglCropPipeline Surface for maximum clarity and frame-rate headroom.
+     */
+    public void startSmoothZoomSession(
+            Surface externalSurface,
+            Range<Integer> fixedFps,
+            boolean disableEis,
+            boolean lockAe,
+            float initialZoomRatio) throws CameraControllerException {
+        if( camera == null ) {
+            throw new CameraControllerException();
+        }
+        BLOCK_FOR_EXTENSIONS();
+        playSound(MediaActionSound.START_VIDEO_RECORDING);
+        try {
+            synchronized( background_camera_lock ) {
+                if( captureSession != null ) {
+                    try {
+                        captureSession.stopRepeating();
+                    }
+                    catch(CameraAccessException | IllegalStateException ignored) {}
+                    try {
+                        captureSession.close();
+                    }
+                    catch(IllegalStateException ignored) {}
+                    captureSession = null;
+                    has_session = false;
+                }
+                smooth_zoom_surface = externalSurface;
+                previewBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                previewIsVideoMode = true;
+                previewBuilder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
+                camera_settings.setupBuilder(previewBuilder, false);
+                if( fixedFps != null ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fixedFps);
+                }
+                if( disableEis ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                    if( supports_optical_stabilization ) {
+                        previewBuilder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON);
+                    }
+                }
+                if( lockAe ) {
+                    previewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true);
+                }
+                if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+                    camera_settings.has_control_zoom_ratio = true;
+                    camera_settings.control_zoom_ratio = initialZoomRatio;
+                    camera_settings.setControlZoomRatio(previewBuilder);
+                    if( smooth_zoom_settings_override_zoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ) {
+                        previewBuilder.set(CaptureRequest.CONTROL_SETTINGS_OVERRIDE, CameraMetadata.CONTROL_SETTINGS_OVERRIDE_ZOOM);
+                    }
+                }
+            }
+            createCaptureSession(true, null, null, null, false);
+        }
+        catch(CameraAccessException e) {
+            clearSmoothZoomSession();
+            MyDebug.logStackTrace(TAG, "failed to start smooth zoom session", e);
+            throw new CameraControllerException();
+        }
+        catch(CameraControllerException e) {
+            clearSmoothZoomSession();
+            throw e;
+        }
+    }
+
+    public void clearSmoothZoomSession() {
+        synchronized( background_camera_lock ) {
+            smooth_zoom_surface = null;
+            smooth_zoom_coordinator = null;
+            smooth_zoom_settings_override_zoom = false;
+            smooth_zoom_tier1_active = false;
+            smooth_zoom_tier1_disable_eis = false;
+            smooth_zoom_tier1_fixed_fps = null;
+            smooth_zoom_active_physical_id = null;
+            smooth_zoom_actual_ratio = -1.0f;
+            if( captureSession != null ) {
+                try {
+                    captureSession.stopRepeating();
+                }
+                catch(CameraAccessException | IllegalStateException ignored) {}
+                try {
+                    captureSession.close();
+                }
+                catch(IllegalStateException ignored) {}
+                captureSession = null;
+                has_session = false;
+            }
         }
     }
 
@@ -7982,6 +8210,33 @@ public class CameraController2 extends CameraController {
                     Log.d(TAG, "frameNumber: " + result.getFrameNumber());
                     Log.d(TAG, "exposure time: " + request.get(CaptureRequest.SENSOR_EXPOSURE_TIME));
                     Log.d(TAG, "frame duration: " + request.get(CaptureRequest.SENSOR_FRAME_DURATION));
+                }
+            }
+            HybridZoomCoordinator szCoord = smooth_zoom_coordinator;
+            if( szCoord != null || smooth_zoom_tier1_active ) {
+                Long sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                Float actualZoom = null;
+                if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ) {
+                    actualZoom = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+                }
+                if( actualZoom == null ) {
+                    actualZoom = camera_settings.has_control_zoom_ratio ? camera_settings.control_zoom_ratio : 1.0f;
+                }
+                String physId = null;
+                if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ) {
+                    physId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+                }
+                String prevPhysId = smooth_zoom_active_physical_id;
+                smooth_zoom_active_physical_id = physId;
+                smooth_zoom_actual_ratio = actualZoom;
+                if( physId != null && !physId.equals(prevPhysId) ) {
+                    Log.i(TAG, "SmoothZoom active physical camera: " + prevPhysId + " -> " + physId + " (actualZoom=" + actualZoom + ")");
+                }
+                if( szCoord != null && sensorTs != null ) {
+                    Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                    Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+                    float expProd = (expNs != null && iso != null) ? (expNs * (float) iso) : -1.0f;
+                    szCoord.recordCaptureResult(sensorTs, actualZoom, physId, expProd);
                 }
             }
             process(request, result);

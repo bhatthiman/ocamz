@@ -1097,4 +1097,33 @@
             <li>Various other improvements and bug fixes.\n</li>
         </ul>
     </string>
+
+    <!-- Smooth Auto-Zoom -->
+    <string name="preference_category_smooth_zoom">Smooth Auto-Zoom</string>
+    <string name="preference_smooth_zoom_mode">Auto-zoom sweep mode</string>
+    <string name="preference_smooth_zoom_mode_summary">Widest lens to telephoto, hold, and reverse smoothly\n%s</string>
+    <string name="preference_smooth_zoom_mode_off">Off</string>
+    <string name="preference_smooth_zoom_mode_hybrid">Experimental 4K GL crop to 720p</string>
+    <string name="preference_smooth_zoom_mode_single">Experimental single-lens 4K crop</string>
+    <string name="preference_smooth_zoom_mode_tier1">Smooth Camera2 (recommended)</string>
+    <string name="smooth_zoom_button_label" translatable="false">SZ</string>
+    <string name="smooth_zoom_button_stop_label" translatable="false">■</string>
+    <string name="smooth_zoom_button_desc">Start or stop automatic zoom slider sweep</string>
+    <string name="smooth_zoom_settings_button_label" translatable="false">⚙</string>
+    <string name="smooth_zoom_settings_button_desc">Smooth zoom slider timing and max zoom settings</string>
+    <string name="preference_smooth_zoom_max">Max zoom target</string>
+    <string name="preference_smooth_zoom_max_summary">Peak zoom level during sweep\n%s</string>
+    <string name="preference_smooth_zoom_max_auto">Auto (telephoto lens)</string>
+    <string name="preference_smooth_zoom_in_ms">Zoom-in duration</string>
+    <string name="preference_smooth_zoom_in_ms_summary">Time to zoom from widest to max\n%s</string>
+    <string name="preference_smooth_zoom_hold_ms">Hold duration</string>
+    <string name="preference_smooth_zoom_hold_ms_summary">Pause at max zoom before reversing\n%s</string>
+    <string name="preference_smooth_zoom_out_ms">Zoom-out duration</string>
+    <string name="preference_smooth_zoom_out_ms_summary">Time to reverse back to widest lens\n%s</string>
+    <string name="preference_smooth_zoom_auto_stop">Auto-stop after sweep</string>
+    <string name="preference_smooth_zoom_auto_stop_summary">Stop recording automatically when zoom returns to widest lens</string>
+    <string name="preference_smooth_zoom_disable_eis">Disable EIS during sweep</string>
+    <string name="preference_smooth_zoom_disable_eis_summary">Reduces re-centering jerks across lens switches (keeps OIS on if supported)</string>
+    <string name="preference_smooth_zoom_lock_ae">Lock exposure during sweep</string>
+    <string name="preference_smooth_zoom_lock_ae_summary">Prevents exposure pumping between lenses in uniform lighting</string>
 </resources>

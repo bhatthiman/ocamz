@@ -6,9 +6,15 @@ import net.sourceforge.opencamera.JavaImageProcessing;
 import net.sourceforge.opencamera.cameracontroller.RawImage;
 //import net.sourceforge.opencamera.MainActivity;
 import net.sourceforge.opencamera.MyDebug;
+import net.sourceforge.opencamera.PreferenceKeys;
 import net.sourceforge.opencamera.R;
 import net.sourceforge.opencamera.TakePhoto;
 import net.sourceforge.opencamera.ToastBoxer;
+import net.sourceforge.opencamera.smoothzoom.AutoZoomProfile;
+import net.sourceforge.opencamera.smoothzoom.EglCropPipeline;
+import net.sourceforge.opencamera.smoothzoom.HybridZoomCoordinator;
+import net.sourceforge.opencamera.smoothzoom.SmoothZoomCapabilities;
+import net.sourceforge.opencamera.smoothzoom.VideoCropRecorder;
 import net.sourceforge.opencamera.cameracontroller.CameraController;
 import net.sourceforge.opencamera.cameracontroller.CameraController1;
 import net.sourceforge.opencamera.cameracontroller.CameraController2;
@@ -47,6 +53,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.content.res.Resources;
@@ -61,8 +68,13 @@ import android.graphics.SurfaceTexture;
 import android.hardware.SensorEvent;
 import android.hardware.SensorManager;
 import android.hardware.camera2.CameraExtensionCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.location.Location;
 import android.media.CamcorderProfile;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.preference.PreferenceManager;
 import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.AsyncTask;
@@ -77,6 +89,7 @@ import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
 import android.util.Log;
 import android.util.Pair;
+import android.util.Range;
 import android.view.GestureDetector;
 //import android.view.Gravity;
 import android.view.LayoutInflater;
@@ -203,6 +216,23 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private long video_accumulated_time; // this time should be added to (System.currentTimeMillis() - video_start_time) to find the true video duration, that takes into account pausing/resuming, as well as any auto-restarts from max filesize
     private long video_time_last_maxfilesize_restart; // when the video last restarted due to maxfilesize (or otherwise 0) - note this is time in ms relative to the recorded video, and not system time
     private boolean video_recorder_is_paused; // whether video_recorder is running but has paused
+    private volatile boolean smooth_zoom_active;
+    private EglCropPipeline smooth_zoom_pipeline;
+    private VideoCropRecorder smooth_zoom_recorder;
+    private HybridZoomCoordinator smooth_zoom_coordinator;
+    private Surface smooth_zoom_preview_surface_wrapper;
+    private boolean smooth_zoom_owns_preview_wrapper;
+    private volatile String smooth_zoom_status_text;
+    private long smooth_zoom_last_ui_update_ms;
+    private Handler smooth_zoom_tier1_handler;
+    private Runnable smooth_zoom_tier1_runnable;
+    private boolean smooth_zoom_fell_back_to_tier1;
+    private HandlerThread smooth_zoom_cmd_thread;
+    private Handler smooth_zoom_cmd_handler;
+    private volatile boolean smooth_zoom_requested;
+    private volatile boolean smooth_zoom_armed_settling;
+    private Handler smooth_zoom_arm_handler;
+    private Runnable smooth_zoom_arm_runnable;
     private boolean video_restart_on_max_filesize;
     private static final long min_safe_restart_video_time = 1000; // if the remaining max time after restart is less than this, don't restart
     /** Stores the file (or similar) to record a video.
@@ -1188,6 +1218,13 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     public void stopVideo(boolean from_restart) {
         if( MyDebug.LOG )
             Log.d(TAG, "stopVideo()");
+        cancelSmoothZoomArm();
+        stopTier1SmoothZoomRamp();
+        if( smooth_zoom_active ) {
+            stopSmoothZoomRecording();
+            return;
+        }
+        smooth_zoom_requested = false;
         if( video_recorder == null ) {
             // no need to do anything if not recording
             // (important to exit, otherwise we'll momentarily switch the take photo icon to video mode in MyApplicationInterface.stoppingVideo() when opening the settings in landscape mode
@@ -1483,7 +1520,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             if( MyDebug.LOG ) {
                 Log.d(TAG, "close camera_controller");
             }
-            if( video_recorder != null ) {
+            if( video_recorder != null || smooth_zoom_active ) {
                 stopVideo(false);
             }
             // make sure we're into continuous video mode for closing
@@ -3189,12 +3226,16 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( video_quality_handler.getCurrentVideoQualityIndex() == -1 && !video_quality_handler.getSupportedVideoQuality().isEmpty() ) {
             // default to FullHD if available, else pick highest quality
             // (FullHD will give smaller file sizes and generally give better performance than 4K so probably better for most users; also seems to suffer from less problems when using manual ISO in Camera2 API)
+            SharedPreferences szPrefs = PreferenceManager.getDefaultSharedPreferences(getContext());
+            boolean prefer720p = !"off".equals(szPrefs.getString(PreferenceKeys.SmoothZoomModePreferenceKey, "tier1_fallback"));
+            int defaultW = prefer720p ? 1280 : 1920;
+            int defaultH = prefer720p ? 720 : 1080;
             video_quality_handler.setCurrentVideoQualityIndex(0); // start with highest quality
             for(int i=0;i<video_quality_handler.getSupportedVideoQuality().size();i++) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "check video quality: " + video_quality_handler.getSupportedVideoQuality().get(i));
                 CamcorderProfile profile = getCamcorderProfile(video_quality_handler.getSupportedVideoQuality().get(i));
-                if( profile.videoFrameWidth == 1920 && profile.videoFrameHeight == 1080 ) {
+                if( profile.videoFrameWidth == defaultW && profile.videoFrameHeight == defaultH ) {
                     video_quality_handler.setCurrentVideoQualityIndex(i);
                     break;
                 }
@@ -4556,6 +4597,39 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 clearFocusAreas();
             }
         }
+    }
+
+    /**
+     * Updates zoom directly with a continuous float zoom ratio on Camera2 (skipping duplicate 1.0x
+     * seekbar dead-zones, integer rounding, per-frame preference writes, and clearFocusAreas()).
+     */
+    public void setZoomRatioSmooth(int nearest_zoom_factor, float target_zoom_ratio) {
+        if( zoom_transition_runnable != null ) {
+            zoom_transition_handler.removeCallbacks(zoom_transition_runnable);
+            zoom_transition_runnable = null;
+        }
+        if( camera_controller == null || !has_zoom || zoom_ratios == null || zoom_ratios.isEmpty() ) {
+            return;
+        }
+        int clamped_idx = Math.max(0, Math.min(max_zoom_factor, nearest_zoom_factor));
+        if( using_android_l ) {
+            float min_r = this.zoom_ratios.get(0) / 100.0f;
+            float max_r = this.zoom_ratios.get(max_zoom_factor) / 100.0f;
+            float clamped_ratio = Math.max(min_r, Math.min(max_r, target_zoom_ratio));
+            camera_controller.setZoom(clamped_idx, clamped_ratio);
+        }
+        else {
+            camera_controller.setZoom(clamped_idx, -1.0f);
+        }
+    }
+
+    /** Persists the final zoom index once a smooth slider sweep completes or stops. */
+    public void finishZoomRatioSmooth(int final_zoom_factor) {
+        if( camera_controller == null || !has_zoom ) {
+            return;
+        }
+        int clamped_idx = Math.max(0, Math.min(max_zoom_factor, final_zoom_factor));
+        applicationInterface.setZoomPref(clamped_idx);
     }
 
     public void setFocusDistance(float new_focus_distance, boolean is_target_distance, boolean show_toast) {
@@ -6055,8 +6129,12 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         test_started_next_output_file = false;
         nextVideoFileInfo = null;
         final VideoProfile profile = getVideoProfile();
+        smooth_zoom_fell_back_to_tier1 = false;
+        smooth_zoom_requested = false;
         VideoFileInfo info = createVideoFile(profile.fileExtension);
         if( info == null ) {
+            smooth_zoom_requested = false;
+            stopTier1SmoothZoomRamp();
             videoFileInfo = new VideoFileInfo();
             applicationInterface.onFailedCreateVideoFileError();
             applicationInterface.cameraInOperation(false, true);
@@ -6321,6 +6399,18 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         video_start_time_set = true;
         video_time_last_maxfilesize_restart = max_filesize_restart ? video_accumulated_time : 0;
         applicationInterface.startedVideo();
+        if( smooth_zoom_requested && !max_filesize_restart && camera_controller instanceof CameraController2 ) {
+            AutoZoomProfile szProfile = buildSmoothZoomProfile(getVideoProfile());
+            smooth_zoom_requested = false;
+            if( szProfile.mode == AutoZoomProfile.Mode.STANDARD_CAMERA2_FALLBACK || smooth_zoom_fell_back_to_tier1 ) {
+                smooth_zoom_fell_back_to_tier1 = false;
+                startTier1SmoothZoomRamp(szProfile);
+            }
+        }
+        else {
+            smooth_zoom_requested = false;
+            smooth_zoom_fell_back_to_tier1 = false;
+        }
         // Don't send intent for ACTION_MEDIA_SCANNER_SCAN_FILE yet - wait until finished, so we get completed file.
         // Don't do any further calls after applicationInterface.startedVideo() that might throw an error - instead video error
         // should be handled by including a call to stopVideo() (since the video_recorder has started).
@@ -6409,6 +6499,8 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     }
 
     private void failedToStartVideoRecorder(VideoProfile profile) {
+        smooth_zoom_requested = false;
+        stopTier1SmoothZoomRamp();
         applicationInterface.onVideoRecordStartError(profile);
         video_recorder.reset();
         video_recorder.release();
@@ -9145,11 +9237,625 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     }
 
     public boolean isVideoRecording() {
-        return video_recorder != null && video_start_time_set;
+        return (video_recorder != null || smooth_zoom_active) && video_start_time_set;
     }
 
     public boolean isVideoRecordingPaused() {
         return isVideoRecording() && video_recorder_is_paused;
+    }
+
+    /** Returns the live HUD status string while a Smooth Auto-Zoom sweep is active, or null. */
+    public String getSmoothZoomStatusText() {
+        return smooth_zoom_status_text;
+    }
+
+    /** True while the SZ workflow is pre-settling at widest lens or actively sweeping. */
+    public boolean isSmoothZoomWorkflowActive() {
+        return smooth_zoom_active || smooth_zoom_armed_settling || smooth_zoom_tier1_handler != null;
+    }
+
+    /**
+     * Triggered by the dedicated small SZ button next to Record.
+     * Auto-jumps to the true widest optical lens (e.g. 0.5x), waits briefly for exposure/lens
+     * settle, then records the full smooth zoom-in -> hold -> zoom-out sweep.
+     */
+    public void toggleSmoothZoomRecording() {
+        if( smooth_zoom_armed_settling ) {
+            cancelSmoothZoomArm();
+            smooth_zoom_requested = false;
+            smooth_zoom_status_text = null;
+            if( camera_controller instanceof CameraController2 ) {
+                ((CameraController2) camera_controller).setSmoothZoomTier1Options(false, false, false, null);
+            }
+            return;
+        }
+        if( isVideoRecording() || smooth_zoom_active ) {
+            stopVideo(false);
+            return;
+        }
+        if( !is_video ) {
+            showToast(null, "Switch to Video mode first");
+            return;
+        }
+        if( !(camera_controller instanceof CameraController2) ) {
+            showToast(null, "Smooth Auto-Zoom needs Camera2 API (Settings > Camera API)");
+            return;
+        }
+        final AutoZoomProfile szProfile = buildSmoothZoomProfile(getVideoProfile());
+        if( szProfile.mode == AutoZoomProfile.Mode.OFF ) {
+            showToast(null, "Smooth Auto-Zoom is Off in Video settings");
+            return;
+        }
+
+        final CameraController2 cc2 = (CameraController2) camera_controller;
+        if( cc2.getPhysicalCameraIdS() != null ) {
+            showToast(null, "Switch to main logical back camera for multi-lens Smooth Zoom");
+            Log.w(TAG, "Smooth Auto-Zoom blocked on standalone physical camera id=" + cc2.getPhysicalCameraIdS());
+            return;
+        }
+        final float hwMin = cc2.getRawMinZoomRatio();
+        final float hwMax = cc2.getRawMaxZoomRatio();
+        final float zMin = szProfile.minZoomOverride > 0f
+                ? HybridZoomCoordinator.clamp(szProfile.minZoomOverride, hwMin, hwMax)
+                : hwMin;
+
+        boolean supportsOverrideZoom = false;
+        Range<Integer> fixedFps = null;
+        try {
+            CameraManager manager = (CameraManager) getContext().getSystemService(Context.CAMERA_SERVICE);
+            String logicalId = cc2.getLogicalCameraIdS();
+            if( manager != null && logicalId != null ) {
+                int targetFps = szProfile.fps <= 30 ? 30 : szProfile.fps;
+                SmoothZoomCapabilities caps = SmoothZoomCapabilities.probe(
+                        manager, logicalId, szProfile.outputWidth, szProfile.outputHeight, targetFps);
+                supportsOverrideZoom = caps.supportsSettingsOverrideZoom;
+                fixedFps = caps.fixedFpsRange;
+                Log.i(TAG, "SmoothZoom arm probe: " + caps.toDiagnosticString());
+            }
+        }
+        catch(Exception e) {
+            Log.w(TAG, "SmoothZoom arm probe failed", e);
+        }
+
+        // Apply multi-lens friendly Camera2 options (EIS off, OIS on, fixed 30fps, SETTINGS_OVERRIDE_ZOOM if supported).
+        cc2.setSmoothZoomTier1Options(true, szProfile.disableEis, supportsOverrideZoom, fixedFps);
+        final Handler cmdHandler = ensureSmoothZoomCmdHandler();
+        cmdHandler.removeCallbacksAndMessages(null);
+        cmdHandler.post(() -> cc2.setZoomRatioDirect(zMin));
+
+        smooth_zoom_requested = true;
+        smooth_zoom_armed_settling = true;
+        smooth_zoom_status_text = String.format(Locale.US, "Smooth Zoom: %.1fx ready…", zMin);
+        Log.i(TAG, "Armed Smooth Auto-Zoom at widest lens zMin=" + zMin + "x (hwRange=[" + hwMin + "x.." + hwMax + "x], overrideZoom=" + supportsOverrideZoom + ", fixedFps=" + fixedFps + ")");
+
+        final Handler armHandler = new Handler(Looper.getMainLooper());
+        smooth_zoom_arm_handler = armHandler;
+        smooth_zoom_arm_runnable = new Runnable() {
+            @Override
+            public void run() {
+                if( smooth_zoom_arm_handler != armHandler || !smooth_zoom_armed_settling ) {
+                    return;
+                }
+                smooth_zoom_armed_settling = false;
+                smooth_zoom_arm_handler = null;
+                smooth_zoom_arm_runnable = null;
+                if( camera_controller == null || !is_video || isVideoRecording() ) {
+                    smooth_zoom_requested = false;
+                    smooth_zoom_status_text = null;
+                    if( camera_controller instanceof CameraController2 ) {
+                        ((CameraController2) camera_controller).setSmoothZoomTier1Options(false, false, false, null);
+                    }
+                    return;
+                }
+                startVideoRecording(false);
+            }
+        };
+        // Give the ultrawide sensor ~350 ms to wake & stabilize exposure before recording frame 1.
+        armHandler.postDelayed(smooth_zoom_arm_runnable, 350L);
+    }
+
+    private void cancelSmoothZoomArm() {
+        if( smooth_zoom_arm_handler != null && smooth_zoom_arm_runnable != null ) {
+            smooth_zoom_arm_handler.removeCallbacks(smooth_zoom_arm_runnable);
+        }
+        smooth_zoom_arm_handler = null;
+        smooth_zoom_arm_runnable = null;
+        smooth_zoom_armed_settling = false;
+    }
+
+    private AutoZoomProfile buildSmoothZoomProfile(VideoProfile videoProfile) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(getContext());
+        String modeStr = prefs.getString(PreferenceKeys.SmoothZoomModePreferenceKey, "tier1_fallback");
+        AutoZoomProfile.Mode mode;
+        switch( modeStr ) {
+            case "hybrid_4k_crop":
+                mode = AutoZoomProfile.Mode.HYBRID_4K_CROP;
+                break;
+            case "single_lens_crop":
+                mode = AutoZoomProfile.Mode.SINGLE_LENS_CROP;
+                break;
+            case "off":
+                mode = AutoZoomProfile.Mode.OFF;
+                break;
+            default:
+                mode = AutoZoomProfile.Mode.STANDARD_CAMERA2_FALLBACK;
+                break;
+        }
+
+        float maxZoomOverride = -1f;
+        String maxStr = prefs.getString(PreferenceKeys.SmoothZoomMaxPreferenceKey, "auto");
+        if( !"auto".equals(maxStr) ) {
+            try {
+                maxZoomOverride = Float.parseFloat(maxStr);
+            }
+            catch(NumberFormatException ignored) {}
+        }
+
+        long zoomInMs = parseLongPref(prefs, PreferenceKeys.SmoothZoomInMsPreferenceKey, AutoZoomProfile.DEFAULT_ZOOM_IN_MS);
+        long holdMs = parseLongPref(prefs, PreferenceKeys.SmoothZoomHoldMsPreferenceKey, AutoZoomProfile.DEFAULT_HOLD_MS);
+        long zoomOutMs = parseLongPref(prefs, PreferenceKeys.SmoothZoomOutMsPreferenceKey, AutoZoomProfile.DEFAULT_ZOOM_OUT_MS);
+        boolean autoStop = prefs.getBoolean(PreferenceKeys.SmoothZoomAutoStopPreferenceKey, true);
+        boolean disableEis = prefs.getBoolean(PreferenceKeys.SmoothZoomDisableEisPreferenceKey, true);
+        boolean lockAe = prefs.getBoolean(PreferenceKeys.SmoothZoomLockAePreferenceKey, false);
+
+        int outW = AutoZoomProfile.DEFAULT_OUTPUT_WIDTH;
+        int outH = AutoZoomProfile.DEFAULT_OUTPUT_HEIGHT;
+        int fps = AutoZoomProfile.DEFAULT_FPS;
+        boolean recordAudio = applicationInterface.getRecordAudioPref();
+        boolean stereo = true;
+        if( videoProfile != null ) {
+            if( videoProfile.videoFrameWidth >= 640 && videoProfile.videoFrameHeight >= 480 ) {
+                outW = videoProfile.videoFrameWidth;
+                outH = videoProfile.videoFrameHeight;
+            }
+            if( videoProfile.videoFrameRate >= 24 && videoProfile.videoFrameRate <= 60 ) {
+                fps = videoProfile.videoFrameRate;
+            }
+            recordAudio = videoProfile.record_audio && !videoProfile.no_audio_permission;
+            stereo = videoProfile.audioChannels >= 2;
+        }
+
+        return new AutoZoomProfile.Builder()
+                .setMode(mode)
+                .setMaxZoomOverride(maxZoomOverride)
+                .setZoomInMs(zoomInMs)
+                .setHoldMs(holdMs)
+                .setZoomOutMs(zoomOutMs)
+                .setOutputSize(outW, outH)
+                .setFps(fps)
+                .setRecordAudio(recordAudio)
+                .setAudioStereo(stereo)
+                .setAutoStopOnComplete(autoStop)
+                .setDisableEis(disableEis)
+                .setLockAeDuringSweep(lockAe)
+                .build();
+    }
+
+    private static long parseLongPref(SharedPreferences prefs, String key, long fallback) {
+        try {
+            return Long.parseLong(prefs.getString(key, String.valueOf(fallback)));
+        }
+        catch(Exception e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * Attempts to start Tier 2 (4K sensor stream -> GLSL adaptive sensor-crop -> MediaCodec MP4).
+     * Returns false if the device lacks support so caller can fall back cleanly to MediaRecorder.
+     */
+    private boolean startSmoothZoomRecording(VideoProfile videoProfile, final AutoZoomProfile szProfile) {
+        if( !(camera_controller instanceof CameraController2) ) {
+            return false;
+        }
+        final CameraController2 cc2 = (CameraController2) camera_controller;
+        String logicalId = cc2.getLogicalCameraIdS();
+        CameraManager manager = (CameraManager) getContext().getSystemService(Context.CAMERA_SERVICE);
+        if( manager == null || logicalId == null ) {
+            return false;
+        }
+
+        final SmoothZoomCapabilities caps;
+        try {
+            caps = SmoothZoomCapabilities.probe(
+                    manager, logicalId, szProfile.outputWidth, szProfile.outputHeight, szProfile.fps);
+            Log.i(TAG, "SmoothZoom probe: " + caps.toDiagnosticString());
+        }
+        catch(Exception e) {
+            Log.e(TAG, "SmoothZoom probe failed; falling back to Tier 1", e);
+            showToast(null, "Smooth Zoom fallback (probe: " + e.getClass().getSimpleName() + ")");
+            return false;
+        }
+
+        if( !caps.canUseTier2(szProfile.outputWidth, szProfile.outputHeight) ) {
+            Log.w(TAG, "Device cannot run Tier 2 at requested output size; falling back to Tier 1");
+            showToast(null, "Smooth Zoom fallback (no suitable stream)");
+            return false;
+        }
+
+        VideoFileInfo info = createVideoFile(videoProfile.fileExtension);
+        if( info == null ) {
+            videoFileInfo = new VideoFileInfo();
+            applicationInterface.onFailedCreateVideoFileError();
+            applicationInterface.cameraInOperation(false, true);
+            return true; // handled error
+        }
+
+        ParcelFileDescriptor pfd = info.video_pfd_saf;
+        ParcelFileDescriptor ownedFilePfd = null;
+        try {
+            if( pfd == null && info.video_filename != null ) {
+                ownedFilePfd = ParcelFileDescriptor.open(
+                        new File(info.video_filename),
+                        ParcelFileDescriptor.MODE_READ_WRITE
+                                | ParcelFileDescriptor.MODE_CREATE
+                                | ParcelFileDescriptor.MODE_TRUNCATE);
+                pfd = ownedFilePfd;
+            }
+            if( pfd == null ) {
+                throw new IOException("No writable ParcelFileDescriptor available for Tier 2 recording");
+            }
+            // Duplicate FD when backed by VideoFileInfo so VideoCropRecorder can close safely.
+            ParcelFileDescriptor muxerPfd = pfd.dup();
+            if( ownedFilePfd != null ) {
+                ownedFilePfd.close();
+                ownedFilePfd = null;
+            }
+
+            videoFileInfo = info;
+            final Handler mainHandler = new Handler(Looper.getMainLooper());
+            final Handler cmdHandler = ensureSmoothZoomCmdHandler();
+            final HybridZoomCoordinator coord = new HybridZoomCoordinator(
+                    szProfile, caps.minZoomRatio, caps.maxZoomRatio, caps.opticalAnchors);
+            smooth_zoom_coordinator = coord;
+            smooth_zoom_last_ui_update_ms = 0L;
+
+            final EglCropPipeline pipeline = new EglCropPipeline(
+                    caps.sourceStreamSize.getWidth(),
+                    caps.sourceStreamSize.getHeight(),
+                    szProfile.outputWidth,
+                    szProfile.outputHeight,
+                    coord,
+                    szProfile.autoStopOnComplete,
+                    new EglCropPipeline.FrameListener() {
+                        @Override
+                        public void onOpticalAnchorChanged(final float newAnchorRatio) {
+                            cmdHandler.removeCallbacksAndMessages(null);
+                            cmdHandler.post(() -> cc2.setZoomRatioDirect(newAnchorRatio));
+                        }
+
+                        @Override
+                        public void onZoomDecision(HybridZoomCoordinator.FrameZoomDecision d, long ts) {
+                            long nowMs = SystemClock.uptimeMillis();
+                            if( nowMs - smooth_zoom_last_ui_update_ms >= 80L ) {
+                                smooth_zoom_last_ui_update_ms = nowMs;
+                                String lens = coord.getLensLabelForRatio(d.actualFrameZoom);
+                                smooth_zoom_status_text = String.format(
+                                        Locale.US, "Smooth Zoom: %s %.2fx (%s)",
+                                        d.phase.name(), d.targetZoom, lens);
+                            }
+                        }
+
+                        @Override
+                        public void onSweepCompleted() {
+                            mainHandler.post(() -> {
+                                if( smooth_zoom_active ) {
+                                    stopVideo(false);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onError(Exception e) {
+                            Log.e(TAG, "EglCropPipeline error", e);
+                            mainHandler.post(() -> {
+                                if( smooth_zoom_active ) {
+                                    stopVideo(false);
+                                }
+                            });
+                        }
+                    });
+            smooth_zoom_pipeline = pipeline;
+
+            Surface cameraInputSurface = pipeline.start();
+
+            int orientationHint = getVideoRotationHint();
+            VideoCropRecorder recorder = new VideoCropRecorder(szProfile, muxerPfd, orientationHint);
+            smooth_zoom_recorder = recorder;
+            Surface encoderSurface = recorder.prepareAndStart();
+
+            cc2.setSmoothZoomSettingsOverrideZoom(caps.supportsSettingsOverrideZoom);
+            cc2.setSmoothZoomCoordinator(coord);
+            cc2.startSmoothZoomSession(
+                    cameraInputSurface,
+                    caps.fixedFpsRange,
+                    szProfile.disableEis,
+                    szProfile.lockAeDuringSweep,
+                    coord.getCurrentOpticalAnchor());
+
+            // Attach preview surface AFTER Camera2 disconnects from TextureView to avoid EGL_BAD_ALLOC.
+            attachPreviewSurfaceToPipeline(pipeline);
+
+            pipeline.startRecording(encoderSurface);
+            long startTsNs = caps.timestampSourceRealtime
+                    ? SystemClock.elapsedRealtimeNanos()
+                    : System.nanoTime();
+            coord.start(startTsNs);
+
+            smooth_zoom_active = true;
+            video_start_time = System.currentTimeMillis();
+            video_start_time_set = true;
+            video_time_last_maxfilesize_restart = 0;
+            video_recorder_is_paused = false;
+            Log.i(TAG, "Tier 2 Smooth Auto-Zoom started: " + caps.sourceStreamSize
+                    + " -> " + szProfile.outputWidth + "x" + szProfile.outputHeight
+                    + " [" + coord.getMinZoom() + "x.." + coord.getMaxZoom() + "x]");
+            applicationInterface.startedVideo();
+            return true;
+        }
+        catch(Exception e) {
+            Log.e(TAG, "Failed to start Tier 2 smooth zoom recording; falling back to Tier 1", e);
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            if( msg.length() > 60 ) msg = msg.substring(0, 60);
+            showToast(null, "Tier 2 fallback -> T1: " + msg);
+            if( ownedFilePfd != null ) {
+                try { ownedFilePfd.close(); } catch(IOException ignored) {}
+            }
+            cleanupSmoothZoomObjects(true);
+            info.close();
+            applicationInterface.deleteUnusedVideo(info.video_method, info.video_uri, info.video_filename);
+            videoFileInfo = new VideoFileInfo();
+            applicationInterface.cameraInOperation(false, true);
+            reconnectCamera(false);
+            return false; // allow MediaRecorder fallback + Tier 1 zoom ramp
+        }
+    }
+
+    private void attachPreviewSurfaceToPipeline(EglCropPipeline pipeline) {
+        smooth_zoom_preview_surface_wrapper = null;
+        smooth_zoom_owns_preview_wrapper = false;
+        if( cameraSurface instanceof MyTextureView ) {
+            MyTextureView tv = (MyTextureView) cameraSurface;
+            // Reset Open Camera's previous preview matrix so EglCropPipeline's uAspectCrop
+            // controls aspect ratio directly without double-stretching.
+            tv.setTransform(new Matrix());
+            SurfaceTexture st = tv.getSurfaceTexture();
+            if( st != null ) {
+                Surface s = new Surface(st);
+                smooth_zoom_preview_surface_wrapper = s;
+                smooth_zoom_owns_preview_wrapper = true;
+                pipeline.setPreviewSurface(s, tv.getWidth(), tv.getHeight());
+            }
+        }
+        else if( cameraSurface instanceof MySurfaceView ) {
+            MySurfaceView sv = (MySurfaceView) cameraSurface;
+            Surface s = sv.getHolder().getSurface();
+            if( s != null && s.isValid() ) {
+                smooth_zoom_preview_surface_wrapper = s;
+                smooth_zoom_owns_preview_wrapper = false;
+                pipeline.setPreviewSurface(s, sv.getWidth(), sv.getHeight());
+            }
+        }
+    }
+
+    private Handler ensureSmoothZoomCmdHandler() {
+        if( smooth_zoom_cmd_thread == null || !smooth_zoom_cmd_thread.isAlive() ) {
+            smooth_zoom_cmd_thread = new HandlerThread("SmoothZoomCamCmd");
+            smooth_zoom_cmd_thread.start();
+            smooth_zoom_cmd_handler = new Handler(smooth_zoom_cmd_thread.getLooper());
+        }
+        return smooth_zoom_cmd_handler;
+    }
+
+    private void stopSmoothZoomCmdHandler() {
+        if( smooth_zoom_cmd_handler != null ) {
+            smooth_zoom_cmd_handler.removeCallbacksAndMessages(null);
+            smooth_zoom_cmd_handler = null;
+        }
+        if( smooth_zoom_cmd_thread != null ) {
+            smooth_zoom_cmd_thread.quitSafely();
+            try {
+                smooth_zoom_cmd_thread.join(500);
+            }
+            catch(InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            smooth_zoom_cmd_thread = null;
+        }
+    }
+
+    private int getVideoRotationHint() {
+        if( camera_controller == null ) return 0;
+        return getImageVideoRotation();
+    }
+
+    private void stopSmoothZoomRecording() {
+        if( !smooth_zoom_active ) return;
+        smooth_zoom_active = false;
+        smooth_zoom_status_text = null;
+        applicationInterface.stoppingVideo();
+
+        boolean validOutput = false;
+        if( smooth_zoom_coordinator != null ) {
+            smooth_zoom_coordinator.cancel();
+        }
+        if( smooth_zoom_pipeline != null ) {
+            try {
+                smooth_zoom_pipeline.stopRecording();
+            }
+            catch(InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if( smooth_zoom_recorder != null ) {
+            validOutput = smooth_zoom_recorder.stopAndRelease();
+            smooth_zoom_recorder = null;
+        }
+        // Release EGL + Camera2 smooth zoom session BEFORE reconnectCamera() reattaches TextureView.
+        cleanupSmoothZoomObjects(true);
+
+        video_start_time_set = false;
+        video_recorder_is_paused = false;
+        applicationInterface.cameraInOperation(false, true);
+        reconnectCamera(false);
+
+        if( validOutput ) {
+            videoFileInfo.close();
+            applicationInterface.stoppedVideo(videoFileInfo.video_method, videoFileInfo.video_uri, videoFileInfo.video_filename);
+        }
+        else {
+            videoFileInfo.close();
+            applicationInterface.deleteUnusedVideo(videoFileInfo.video_method, videoFileInfo.video_uri, videoFileInfo.video_filename);
+        }
+        videoFileInfo = new VideoFileInfo();
+    }
+
+    private void cleanupSmoothZoomObjects(boolean clearSession) {
+        stopSmoothZoomCmdHandler();
+        if( clearSession && camera_controller instanceof CameraController2 ) {
+            ((CameraController2) camera_controller).clearSmoothZoomSession();
+        }
+        if( smooth_zoom_pipeline != null ) {
+            smooth_zoom_pipeline.release();
+            smooth_zoom_pipeline = null;
+        }
+        if( smooth_zoom_owns_preview_wrapper && smooth_zoom_preview_surface_wrapper != null ) {
+            try {
+                smooth_zoom_preview_surface_wrapper.release();
+            }
+            catch(Exception ignored) {}
+        }
+        smooth_zoom_preview_surface_wrapper = null;
+        smooth_zoom_owns_preview_wrapper = false;
+        smooth_zoom_coordinator = null;
+        smooth_zoom_recorder = null;
+        smooth_zoom_status_text = null;
+    }
+
+    /** Option A (recommended default): MediaRecorder + continuous Camera2 CONTROL_ZOOM_RATIO ramp. */
+    private void startTier1SmoothZoomRamp(final AutoZoomProfile szProfile) {
+        stopTier1SmoothZoomRamp();
+        if( !(camera_controller instanceof CameraController2) ) {
+            Log.w(TAG, "Smooth Camera2 Zoom skipped: not on Camera2 API");
+            showToast(null, "Smooth Auto-Zoom needs Camera2 API (Settings > Camera API)");
+            return;
+        }
+        final CameraController2 cc2 = (CameraController2) camera_controller;
+        final float hwMin = cc2.getRawMinZoomRatio();
+        final float hwMax = cc2.getRawMaxZoomRatio();
+        if( hwMax <= hwMin + 0.05f ) {
+            Log.w(TAG, "Smooth Camera2 Zoom skipped: zoom range [" + hwMin + ", " + hwMax + "]");
+            showToast(null, "Smooth Zoom unavailable (camera has no zoom range)");
+            return;
+        }
+
+        final float zMin = szProfile.minZoomOverride > 0f
+                ? HybridZoomCoordinator.clamp(szProfile.minZoomOverride, hwMin, hwMax)
+                : hwMin;
+
+        boolean supportsOverrideZoom = false;
+        Range<Integer> fixedFps = null;
+        float autoTele = Math.min(hwMax, Math.max(zMin * 3.0f, 3.0f));
+        try {
+            CameraManager manager = (CameraManager) getContext().getSystemService(Context.CAMERA_SERVICE);
+            String logicalId = cc2.getLogicalCameraIdS();
+            if( manager != null && logicalId != null ) {
+                int targetFps = szProfile.fps <= 30 ? 30 : szProfile.fps;
+                SmoothZoomCapabilities caps = SmoothZoomCapabilities.probe(
+                        manager, logicalId, szProfile.outputWidth, szProfile.outputHeight, targetFps);
+                supportsOverrideZoom = caps.supportsSettingsOverrideZoom;
+                fixedFps = caps.fixedFpsRange;
+                if( szProfile.maxZoomOverride <= 0f && caps.opticalAnchors != null && caps.opticalAnchors.length > 0 ) {
+                    float widestTele = caps.opticalAnchors[caps.opticalAnchors.length - 1].zoomRatio;
+                    if( widestTele > 1.2f ) {
+                        autoTele = HybridZoomCoordinator.clamp(widestTele, zMin, hwMax);
+                    }
+                }
+                Log.i(TAG, "Smooth Camera2 probe: " + caps.toDiagnosticString());
+            }
+        }
+        catch(Exception e) {
+            Log.w(TAG, "Smooth Camera2 probe failed", e);
+        }
+
+        // Keep multi-lens friendly Camera2 options active (EIS off, OIS on, fixed 30fps, SETTINGS_OVERRIDE_ZOOM if supported).
+        cc2.setSmoothZoomTier1Options(true, szProfile.disableEis, supportsOverrideZoom, fixedFps);
+
+        final float zMax = szProfile.maxZoomOverride > 0f
+                ? HybridZoomCoordinator.clamp(szProfile.maxZoomOverride, zMin, hwMax)
+                : autoTele;
+        Log.i(TAG, "Starting Smooth Camera2 Zoom sweep [" + zMin + "x .. " + zMax + "x] (hw=[" + hwMin + "x.." + hwMax + "x], overrideZoom=" + supportsOverrideZoom + ", fixedFps=" + fixedFps + ")");
+
+        final long startNs = SystemClock.elapsedRealtimeNanos();
+        final Handler cmdHandler = ensureSmoothZoomCmdHandler();
+        final Handler handler = new Handler(Looper.getMainLooper());
+        smooth_zoom_tier1_handler = handler;
+        smooth_zoom_tier1_runnable = new Runnable() {
+            @Override
+            public void run() {
+                if( smooth_zoom_tier1_handler != handler || !isVideoRecording() ) {
+                    cc2.setSmoothZoomTier1Options(false, false, false, null);
+                    smooth_zoom_status_text = null;
+                    return;
+                }
+                long elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L;
+                final float targetZoom;
+                String phaseLabel;
+                if( elapsedMs < szProfile.prerollMs ) {
+                    targetZoom = zMin;
+                    phaseLabel = "PREROLL";
+                }
+                else if( elapsedMs < szProfile.prerollMs + szProfile.zoomInMs ) {
+                    float p = (float) (elapsedMs - szProfile.prerollMs) / (float) szProfile.zoomInMs;
+                    targetZoom = HybridZoomCoordinator.logInterpolate(zMin, zMax, HybridZoomCoordinator.smootherStep(p));
+                    phaseLabel = "IN";
+                }
+                else if( elapsedMs < szProfile.prerollMs + szProfile.zoomInMs + szProfile.holdMs ) {
+                    targetZoom = zMax;
+                    phaseLabel = "HOLD";
+                }
+                else if( elapsedMs < szProfile.prerollMs + szProfile.zoomInMs + szProfile.holdMs + szProfile.zoomOutMs ) {
+                    float p = (float) (elapsedMs - szProfile.prerollMs - szProfile.zoomInMs - szProfile.holdMs)
+                            / (float) szProfile.zoomOutMs;
+                    targetZoom = HybridZoomCoordinator.logInterpolate(zMin, zMax, HybridZoomCoordinator.smootherStep(1.0f - p));
+                    phaseLabel = "OUT";
+                }
+                else {
+                    cmdHandler.removeCallbacksAndMessages(null);
+                    cmdHandler.post(() -> cc2.setZoomRatioDirect(zMin));
+                    cc2.setSmoothZoomTier1Options(false, false, false, null);
+                    smooth_zoom_status_text = null;
+                    if( szProfile.autoStopOnComplete ) {
+                        stopVideo(false);
+                    }
+                    return;
+                }
+                cmdHandler.removeCallbacksAndMessages(null);
+                cmdHandler.post(() -> cc2.setZoomRatioDirect(targetZoom));
+                String physId = cc2.getSmoothZoomActivePhysicalId();
+                String camTag = (physId != null && !physId.isEmpty()) ? (" [cam " + physId + "]") : "";
+                smooth_zoom_status_text = String.format(Locale.US, "Smooth Zoom: %s %.2fx%s", phaseLabel, targetZoom, camTag);
+                handler.postDelayed(this, 33L);
+            }
+        };
+        cmdHandler.removeCallbacksAndMessages(null);
+        cmdHandler.post(() -> cc2.setZoomRatioDirect(zMin));
+        handler.post(smooth_zoom_tier1_runnable);
+    }
+
+    private void stopTier1SmoothZoomRamp() {
+        if( smooth_zoom_tier1_handler != null && smooth_zoom_tier1_runnable != null ) {
+            smooth_zoom_tier1_handler.removeCallbacks(smooth_zoom_tier1_runnable);
+        }
+        smooth_zoom_tier1_handler = null;
+        smooth_zoom_tier1_runnable = null;
+        if( !smooth_zoom_active ) {
+            if( camera_controller instanceof CameraController2 ) {
+                ((CameraController2) camera_controller).setSmoothZoomTier1Options(false, false, false, null);
+            }
+            stopSmoothZoomCmdHandler();
+            smooth_zoom_status_text = null;
+        }
     }
 
     /** Returns the time of the current video.

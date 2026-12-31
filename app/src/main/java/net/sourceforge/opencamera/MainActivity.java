@@ -80,10 +80,13 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
+import android.os.SystemClock;
 import android.text.Html;
+import android.text.InputType;
 import android.util.Log;
 import android.util.Size;
 import android.util.SizeF;
+import android.view.Choreographer;
 import android.view.GestureDetector;
 import android.view.GestureDetector.SimpleOnGestureListener;
 import android.view.KeyEvent;
@@ -98,10 +101,17 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
+import android.widget.ArrayAdapter;
+import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.SeekBar.OnSeekBarChangeListener;
+import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 
@@ -1500,6 +1510,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         }
         super.onPause(); // docs say to call this before freeing other things
         this.app_is_paused = true;
+        stopZoomSliderSweep();
 
         mainUI.destroyPopup(); // important as user could change/reset settings from Android settings when pausing
         if( this.switch_multi_camera_dialog != null ) {
@@ -1833,6 +1844,423 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         if( MyDebug.LOG )
             Log.d(TAG, "clickedTakePhoto");
         this.takePicture(false);
+    }
+
+    private Handler zoom_slider_sweep_handler;
+    private Runnable zoom_slider_sweep_start_runnable;
+    private Choreographer.FrameCallback zoom_slider_frame_callback;
+    private boolean zoom_slider_sweep_running;
+    private boolean updating_zoom_seekbar_programmatically;
+    private int zoom_slider_last_idx = -1;
+
+    public boolean isZoomSliderSweepRunning() {
+        return zoom_slider_sweep_running;
+    }
+
+    /** User has clicked the small SZ button to smoothly slide Open Camera's native zoom slider.
+     */
+    public void clickedSmoothZoom(View view) {
+        if( MyDebug.LOG )
+            Log.d(TAG, "clickedSmoothZoom");
+        if( zoom_slider_sweep_running ) {
+            stopZoomSliderSweep();
+            return;
+        }
+        startZoomSliderSweep();
+    }
+
+    private void syncZoomSeekBarThumb(SeekBar zoomSeekBar, int maxIdx, int idx) {
+        if( zoomSeekBar == null ) return;
+        updating_zoom_seekbar_programmatically = true;
+        try {
+            zoomSeekBar.setProgress(maxIdx - idx);
+        }
+        finally {
+            updating_zoom_seekbar_programmatically = false;
+        }
+    }
+
+    private void startZoomSliderSweep() {
+        if( preview == null || preview.getCameraController() == null || !preview.supportsZoom() ) {
+            Toast.makeText(this, "Zoom not supported on this camera", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final SeekBar zoomSeekBar = findViewById(R.id.zoom_seekbar);
+        final int maxIdx = preview.getMaxZoom();
+        if( zoomSeekBar == null || maxIdx <= 0 ) {
+            Toast.makeText(this, "Zoom slider unavailable", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        final long zoomInMs = parseLongPrefString(prefs, PreferenceKeys.SmoothZoomInMsPreferenceKey, 5000L, 500L, 60000L);
+        final long holdMs = parseLongPrefString(prefs, PreferenceKeys.SmoothZoomHoldMsPreferenceKey, 500L, 0L, 30000L);
+        final long zoomOutMs = parseLongPrefString(prefs, PreferenceKeys.SmoothZoomOutMsPreferenceKey, 5000L, 0L, 60000L);
+        final boolean startWidest = prefs.getBoolean(PreferenceKeys.SmoothZoomStartWidestPreferenceKey, true);
+        final String maxZoomStr = prefs.getString(PreferenceKeys.SmoothZoomMaxPreferenceKey, "3.0");
+        final String curve = prefs.getString(PreferenceKeys.SmoothZoomCurvePreferenceKey, "smooth_log");
+
+        final int currentIdx = Math.max(0, Math.min(maxIdx, preview.getCameraController().getZoom()));
+        final int startIdx = startWidest ? 0 : currentIdx;
+        final float hwMaxRatio = Math.max(0.1f, preview.getZoomRatio(maxIdx));
+        final float startRatio = Math.max(0.1f, preview.getZoomRatio(startIdx));
+
+        final float targetMaxRatio;
+        if( "max".equals(maxZoomStr) ) {
+            targetMaxRatio = hwMaxRatio;
+        }
+        else if( "auto".equals(maxZoomStr) || maxZoomStr == null || maxZoomStr.isEmpty() ) {
+            targetMaxRatio = Math.min(hwMaxRatio, 3.0f);
+        }
+        else {
+            float parsed = hwMaxRatio;
+            try {
+                parsed = Float.parseFloat(maxZoomStr);
+            }
+            catch(NumberFormatException ignored) {}
+            targetMaxRatio = Math.max(startRatio, Math.min(hwMaxRatio, parsed));
+        }
+
+        int computedEndIdx = findClosestZoomIndex(startIdx, maxIdx, targetMaxRatio);
+        if( computedEndIdx <= startIdx ) {
+            Toast.makeText(this, "Max zoom must be above current start zoom", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int endIdx = computedEndIdx;
+        final float endRatio = Math.max(startRatio + 0.01f, preview.getZoomRatio(endIdx));
+
+        stopZoomSliderSweep();
+        zoom_slider_sweep_running = true;
+        zoom_slider_last_idx = startIdx;
+        final Handler handler = new Handler(Looper.getMainLooper());
+        zoom_slider_sweep_handler = handler;
+        mainUI.updateSmoothZoomButton();
+
+        final boolean needPreJump = startWidest && currentIdx != startIdx;
+        final long settleDelayMs = needPreJump ? 350L : 0L;
+        if( needPreJump ) {
+            syncZoomSeekBarThumb(zoomSeekBar, maxIdx, startIdx);
+            preview.setZoomRatioSmooth(startIdx, startRatio);
+        }
+
+        final long zoomInNs = zoomInMs * 1_000_000L;
+        final long holdNs = holdMs * 1_000_000L;
+        final long zoomOutNs = zoomOutMs * 1_000_000L;
+        final boolean[] holdSent = new boolean[] { false };
+        final float[] lastRatio = new float[] { startRatio };
+
+        final Choreographer.FrameCallback frameCb = new Choreographer.FrameCallback() {
+            private long startFrameNs = -1L;
+
+            @Override
+            public void doFrame(long frameTimeNanos) {
+                if( !zoom_slider_sweep_running || zoom_slider_frame_callback != this || preview == null || preview.getCameraController() == null ) {
+                    return;
+                }
+                if( startFrameNs < 0L ) {
+                    startFrameNs = frameTimeNanos;
+                }
+                long elapsedNs = Math.max(0L, frameTimeNanos - startFrameNs);
+                float targetRatio;
+                boolean skipCameraCall = false;
+                boolean done = false;
+
+                if( elapsedNs < zoomInNs ) {
+                    float p = Math.max(0f, Math.min(1f, (float) elapsedNs / (float) zoomInNs));
+                    targetRatio = evaluateZoomCurve(curve, p, startRatio, endRatio);
+                }
+                else if( elapsedNs < zoomInNs + holdNs ) {
+                    targetRatio = endRatio;
+                    if( holdSent[0] ) {
+                        skipCameraCall = true;
+                    }
+                    else {
+                        holdSent[0] = true;
+                    }
+                }
+                else if( zoomOutNs > 0L && elapsedNs < zoomInNs + holdNs + zoomOutNs ) {
+                    float p = Math.max(0f, Math.min(1f, (float) (elapsedNs - zoomInNs - holdNs) / (float) zoomOutNs));
+                    targetRatio = evaluateZoomCurve(curve, 1f - p, startRatio, endRatio);
+                }
+                else {
+                    targetRatio = (zoomOutNs > 0L) ? startRatio : endRatio;
+                    done = true;
+                }
+
+                if( !skipCameraCall ) {
+                    int nextIdx = done
+                            ? (zoomOutNs > 0L ? startIdx : endIdx)
+                            : findClosestZoomIndex(startIdx, endIdx, targetRatio);
+                    if( nextIdx != zoom_slider_last_idx ) {
+                        zoom_slider_last_idx = nextIdx;
+                        syncZoomSeekBarThumb(zoomSeekBar, maxIdx, nextIdx);
+                    }
+                    if( done || Math.abs(targetRatio - lastRatio[0]) > 0.0005f ) {
+                        lastRatio[0] = targetRatio;
+                        preview.setZoomRatioSmooth(nextIdx, targetRatio);
+                    }
+                }
+
+                if( done ) {
+                    stopZoomSliderSweep();
+                }
+                else {
+                    Choreographer.getInstance().postFrameCallback(this);
+                }
+            }
+        };
+
+        zoom_slider_frame_callback = frameCb;
+        if( settleDelayMs > 0L ) {
+            zoom_slider_sweep_start_runnable = () -> {
+                zoom_slider_sweep_start_runnable = null;
+                if( zoom_slider_sweep_running && zoom_slider_frame_callback == frameCb ) {
+                    Choreographer.getInstance().postFrameCallback(frameCb);
+                }
+            };
+            handler.postDelayed(zoom_slider_sweep_start_runnable, settleDelayMs);
+        }
+        else {
+            Choreographer.getInstance().postFrameCallback(frameCb);
+        }
+    }
+
+    private void stopZoomSliderSweep() {
+        if( zoom_slider_sweep_handler != null && zoom_slider_sweep_start_runnable != null ) {
+            zoom_slider_sweep_handler.removeCallbacks(zoom_slider_sweep_start_runnable);
+        }
+        zoom_slider_sweep_start_runnable = null;
+        if( zoom_slider_frame_callback != null ) {
+            Choreographer.getInstance().removeFrameCallback(zoom_slider_frame_callback);
+            zoom_slider_frame_callback = null;
+        }
+        zoom_slider_sweep_handler = null;
+        boolean wasRunning = zoom_slider_sweep_running;
+        zoom_slider_sweep_running = false;
+        if( wasRunning && preview != null && zoom_slider_last_idx >= 0 ) {
+            preview.finishZoomRatioSmooth(zoom_slider_last_idx);
+        }
+        if( wasRunning && mainUI != null ) {
+            mainUI.updateSmoothZoomButton();
+        }
+    }
+
+    /** Evaluates normalized progress p in [0..1] using the chosen zoom curve. */
+    private float evaluateZoomCurve(String curve, float p, float startRatio, float endRatio) {
+        p = Math.max(0f, Math.min(1f, p));
+        String mode = curve != null ? curve : "smooth_log";
+        double logStart = Math.log(Math.max(0.01f, startRatio));
+        double logEnd = Math.log(Math.max(0.01f, endRatio));
+        switch( mode ) {
+            case "log":
+                return (float) Math.exp(logStart + (logEnd - logStart) * p);
+            case "linear":
+                return startRatio + (endRatio - startRatio) * p;
+            case "linear_smooth": {
+                float e = p * p * p * (p * (p * 6f - 15f) + 10f);
+                return startRatio + (endRatio - startRatio) * e;
+            }
+            case "ease_in": {
+                float e = p * p;
+                return (float) Math.exp(logStart + (logEnd - logStart) * e);
+            }
+            case "smooth_log":
+            default: {
+                float e = p * p * p * (p * (p * 6f - 15f) + 10f);
+                return (float) Math.exp(logStart + (logEnd - logStart) * e);
+            }
+        }
+    }
+
+    private int findClosestZoomIndex(int minIdx, int maxIdx, float targetRatio) {
+        if( preview == null ) return minIdx;
+        int bestIdx = minIdx;
+        float bestDiff = Math.abs(preview.getZoomRatio(minIdx) - targetRatio);
+        for(int i = minIdx + 1; i <= maxIdx; i++) {
+            float r = preview.getZoomRatio(i);
+            float diff = Math.abs(r - targetRatio);
+            if( diff <= bestDiff ) {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+            else if( r > targetRatio ) {
+                break;
+            }
+        }
+        return bestIdx;
+    }
+
+    private long parseLongPrefString(SharedPreferences prefs, String key, long defVal, long minVal, long maxVal) {
+        String s = prefs.getString(key, String.valueOf(defVal));
+        long val = defVal;
+        if( s != null ) {
+            try {
+                val = Long.parseLong(s.trim());
+            }
+            catch(NumberFormatException ignored) {}
+        }
+        return Math.max(minVal, Math.min(maxVal, val));
+    }
+
+    /** User has clicked the small gear button to configure smooth zoom slider timing, curve & max zoom limit.
+     */
+    public void clickedSmoothZoomSettings(View view) {
+        if( MyDebug.LOG )
+            Log.d(TAG, "clickedSmoothZoomSettings");
+        if( preview == null || preview.getCameraController() == null || !preview.supportsZoom() ) {
+            Toast.makeText(this, "Zoom not supported on this camera", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        final int maxIdx = preview.getMaxZoom();
+        final float hwMin = preview.getZoomRatio(0);
+        final float hwMax = preview.getZoomRatio(maxIdx);
+
+        long curInMs = parseLongPrefString(prefs, PreferenceKeys.SmoothZoomInMsPreferenceKey, 5000L, 500L, 60000L);
+        long curHoldMs = parseLongPrefString(prefs, PreferenceKeys.SmoothZoomHoldMsPreferenceKey, 500L, 0L, 30000L);
+        long curOutMs = parseLongPrefString(prefs, PreferenceKeys.SmoothZoomOutMsPreferenceKey, 5000L, 0L, 60000L);
+        String curMaxStr = prefs.getString(PreferenceKeys.SmoothZoomMaxPreferenceKey, "3.0");
+        String curCurve = prefs.getString(PreferenceKeys.SmoothZoomCurvePreferenceKey, "smooth_log");
+        boolean curStartWidest = prefs.getBoolean(PreferenceKeys.SmoothZoomStartWidestPreferenceKey, true);
+
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (18 * density);
+        int gap = (int) (8 * density);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(pad, pad / 2, pad, pad / 2);
+        scroll.addView(container);
+
+        TextView rangeTv = new TextView(this);
+        rangeTv.setText(String.format(Locale.US, "Camera zoom slider range: %.1fx – %.1fx", hwMin, hwMax));
+        rangeTv.setPadding(0, 0, 0, gap);
+        container.addView(rangeTv);
+
+        final EditText inEdit = addDecimalField(container, "Zoom-in time (seconds):", String.format(Locale.US, "%.1f", curInMs / 1000.0), gap);
+        final EditText holdEdit = addDecimalField(container, "Hold at max (seconds):", String.format(Locale.US, "%.1f", curHoldMs / 1000.0), gap);
+        final EditText outEdit = addDecimalField(container, "Zoom-out time (seconds, 0 = stop at max):", String.format(Locale.US, "%.1f", curOutMs / 1000.0), gap);
+
+        TextView curveLabel = new TextView(this);
+        curveLabel.setText("Zoom curve:");
+        container.addView(curveLabel);
+
+        final String[] curveValues = new String[] { "smooth_log", "log", "linear", "linear_smooth", "ease_in" };
+        final String[] curveLabels = new String[] {
+                "Smooth Log (current)",
+                "Logarithmic (constant)",
+                "Linear",
+                "Linear (smooth ease)",
+                "Ease-In (fast finish)"
+        };
+        int curveSelectedPos = 0;
+        for(int i = 0; i < curveValues.length; i++) {
+            if( curveValues[i].equals(curCurve) ) {
+                curveSelectedPos = i;
+                break;
+            }
+        }
+        final Spinner curveSpinner = new Spinner(this);
+        ArrayAdapter<String> curveAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, curveLabels);
+        curveSpinner.setAdapter(curveAdapter);
+        curveSpinner.setSelection(curveSelectedPos);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spLp.bottomMargin = gap;
+        curveSpinner.setLayoutParams(spLp);
+        container.addView(curveSpinner);
+
+        TextView maxLabel = new TextView(this);
+        maxLabel.setText("Max zoom limit:");
+        container.addView(maxLabel);
+
+        final String[] values = new String[] { "max", "1.5", "2.0", "3.0", "4.0", "5.0", "6.0", "8.0", "10.0", "12.0", "15.0" };
+        final String[] labels = new String[values.length];
+        labels[0] = String.format(Locale.US, "Max slider (%.1fx)", hwMax);
+        int selectedPos = 3; // default 3.0x
+        if( "max".equals(curMaxStr) ) {
+            selectedPos = 0;
+        }
+        else if( "auto".equals(curMaxStr) ) {
+            selectedPos = (hwMax >= 3.0f) ? 3 : 0;
+        }
+        for(int i = 1; i < values.length; i++) {
+            labels[i] = values[i].endsWith(".0") ? (values[i].substring(0, values[i].length() - 2) + "x") : (values[i] + "x");
+            if( values[i].equals(curMaxStr) ) {
+                selectedPos = i;
+            }
+        }
+        final Spinner maxSpinner = new Spinner(this);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels);
+        maxSpinner.setAdapter(adapter);
+        maxSpinner.setSelection(selectedPos);
+        container.addView(maxSpinner);
+
+        final CheckBox startWidestCb = new CheckBox(this);
+        startWidestCb.setText(String.format(Locale.US, "Start from widest lens (%.1fx)", hwMin));
+        startWidestCb.setChecked(curStartWidest);
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbLp.topMargin = gap;
+        startWidestCb.setLayoutParams(cbLp);
+        container.addView(startWidestCb);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Smooth Zoom Slider")
+                .setView(scroll)
+                .setPositiveButton("Save", (dialog, which) -> {
+                    long inMs = parseSecondsToMs(inEdit.getText().toString(), 5000L, 500L, 60000L);
+                    long holdMs = parseSecondsToMs(holdEdit.getText().toString(), 500L, 0L, 30000L);
+                    long outMs = parseSecondsToMs(outEdit.getText().toString(), 5000L, 0L, 60000L);
+                    String curveVal = curveValues[Math.max(0, Math.min(curveValues.length - 1, curveSpinner.getSelectedItemPosition()))];
+                    String maxVal = values[Math.max(0, Math.min(values.length - 1, maxSpinner.getSelectedItemPosition()))];
+                    boolean startW = startWidestCb.isChecked();
+                    prefs.edit()
+                            .putString(PreferenceKeys.SmoothZoomInMsPreferenceKey, String.valueOf(inMs))
+                            .putString(PreferenceKeys.SmoothZoomHoldMsPreferenceKey, String.valueOf(holdMs))
+                            .putString(PreferenceKeys.SmoothZoomOutMsPreferenceKey, String.valueOf(outMs))
+                            .putString(PreferenceKeys.SmoothZoomCurvePreferenceKey, curveVal)
+                            .putString(PreferenceKeys.SmoothZoomMaxPreferenceKey, maxVal)
+                            .putBoolean(PreferenceKeys.SmoothZoomStartWidestPreferenceKey, startW)
+                            .apply();
+                    String curveDisp = curveLabels[curveSpinner.getSelectedItemPosition()];
+                    String maxDisp = labels[maxSpinner.getSelectedItemPosition()];
+                    Toast.makeText(
+                            MainActivity.this,
+                            String.format(Locale.US, "Saved: %s · %.1fs/%.1fs/%.1fs · %s",
+                                    curveDisp, inMs / 1000.0, holdMs / 1000.0, outMs / 1000.0, maxDisp),
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private EditText addDecimalField(LinearLayout parent, String label, String initialText, int bottomGapPx) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        parent.addView(tv);
+        EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        et.setText(initialText);
+        et.setSelection(initialText.length());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = bottomGapPx;
+        et.setLayoutParams(lp);
+        parent.addView(et);
+        return et;
+    }
+
+    private long parseSecondsToMs(String text, long defaultMs, long minMs, long maxMs) {
+        try {
+            double sec = Double.parseDouble(text.trim());
+            long ms = Math.round(sec * 1000.0);
+            return Math.max(minMs, Math.min(maxMs, ms));
+        }
+        catch(Exception ignored) {
+            return defaultMs;
+        }
     }
 
     /** User has clicked button to take a photo snapshot whilst video recording.
@@ -5512,6 +5940,9 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
 
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if( updating_zoom_seekbar_programmatically ) {
+                    return;
+                }
                 if( MyDebug.LOG )
                     Log.d(TAG, "zoom onProgressChanged: " + progress);
                 // note we zoom even if !fromUser, as various other UI controls (multitouch, volume key zoom)

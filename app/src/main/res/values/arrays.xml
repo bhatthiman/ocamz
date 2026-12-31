@@ -1050,4 +1050,61 @@
         <item>preference_gallery_exclude_legacy</item>
         <item>preference_gallery_all_editors</item>
     </string-array>
+
+    <!-- Smooth Auto-Zoom -->
+    <string-array name="preference_smooth_zoom_mode_entries">
+        <item>@string/preference_smooth_zoom_mode_tier1</item>
+        <item>@string/preference_smooth_zoom_mode_hybrid</item>
+        <item>@string/preference_smooth_zoom_mode_single</item>
+        <item>@string/preference_smooth_zoom_mode_off</item>
+    </string-array>
+    <string-array name="preference_smooth_zoom_mode_values">
+        <item>tier1_fallback</item>
+        <item>hybrid_4k_crop</item>
+        <item>single_lens_crop</item>
+        <item>off</item>
+    </string-array>
+
+    <string-array name="preference_smooth_zoom_max_entries">
+        <item>@string/preference_smooth_zoom_max_auto</item>
+        <item>2x</item>
+        <item>3x</item>
+        <item>5x</item>
+        <item>10x</item>
+    </string-array>
+    <string-array name="preference_smooth_zoom_max_values">
+        <item>auto</item>
+        <item>2.0</item>
+        <item>3.0</item>
+        <item>5.0</item>
+        <item>10.0</item>
+    </string-array>
+
+    <string-array name="preference_smooth_zoom_duration_entries">
+        <item>2.0 s</item>
+        <item>3.0 s</item>
+        <item>5.0 s</item>
+        <item>7.5 s</item>
+        <item>10.0 s</item>
+    </string-array>
+    <string-array name="preference_smooth_zoom_duration_values">
+        <item>2000</item>
+        <item>3000</item>
+        <item>5000</item>
+        <item>7500</item>
+        <item>10000</item>
+    </string-array>
+
+    <string-array name="preference_smooth_zoom_hold_entries">
+        <item>0.0 s</item>
+        <item>0.5 s</item>
+        <item>1.0 s</item>
+        <item>2.0 s</item>
+    </string-array>
+    <string-array name="preference_smooth_zoom_hold_values">
+        <item>0</item>
+        <item>500</item>
+        <item>1000</item>
+        <item>2000</item>
+    </string-array>
 </resources>
