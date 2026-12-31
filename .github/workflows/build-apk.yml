@@ -18,34 +18,52 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17 (project toolchain)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Set up JDK 21 (Gradle / AGP runtime)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 37 platform & build tools
+      - name: Ensure Android SDK 37 platform & build tools
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-37" "build-tools;36.0.0" "platform-tools" || \
-          sdkmanager "platforms;android-36" "build-tools;35.0.0" "platform-tools"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using ANDROID_HOME=$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(which sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --list_installed | grep -E "platforms;android-|build-tools;" || true
+          "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" "platform-tools" || \
+          "$SDKMANAGER" "platforms;android-37" "build-tools;35.0.0" "platform-tools" || \
+          "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0" "platform-tools" || \
+          echo "::warning title=SDK Manager::Could not install requested SDK; continuing with preinstalled SDK"
 
       - name: Make gradlew executable
         run: chmod +x gradlew
 
       - name: Run unit tests & build debug APK
-        run: ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug 2>&1 | tee build.log
+
+      - name: Report build error summary
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            ERR=$(grep -E "error:|FAILED|FAILURE:|What went wrong|Caused by:" build.log | head -n 40 | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1800)
+            echo "::error title=Gradle Build Error::${ERR:-See build.log}"
+            TAIL=$(tail -n 30 build.log | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1800)
+            echo "::warning title=Build Log Tail::${TAIL}"
+          fi
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
